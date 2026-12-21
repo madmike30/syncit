@@ -288,8 +288,9 @@ public sealed class V14FeatureTests
         if (!excluded)
         {
             var replacement = new DriveFile { Id = "another", Name = "old.txt", MimeType = "text/plain", Md5Checksum = "changed" };
-            await Assert.ThrowsAsync<IOException>(() => Invoke(h.Engine, "HandleRemoteChangeAsync", replacement,
-                "private/old.txt", h.Pair, CancellationToken.None));
+            await Invoke(h.Engine, "HandleRemoteChangeAsync", replacement,
+                "private/old.txt", h.Pair, CancellationToken.None);
+            (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
             File.ReadAllText(old).Should().Be("edited locally");
         }
         await h.Engine.DisposeAsync();
@@ -383,12 +384,60 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoteRetry_PreservesLaterEditsAndContinuesPage(bool preferRemote)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path, p => p.ConflictPolicy.Resolution = ConflictResolution.PreferRemote);
+        const string name = "blocked.txt";
+        var path = Path.Combine(root.Path, name);
+        File.WriteAllText(path, "draft");
+        var hash = await HashHelper.ComputeMd5Async(path);
+        var file = new DriveFile { Id = "id", Name = name, MimeType = "text/plain", HeadRevisionId = "two",
+            Md5Checksum = HashHelper.ComputeMd5(new MemoryStream("new"u8.ToArray())) };
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(name);
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.Write("new"u8))
+            .Returns(Task.CompletedTask);
+        if (preferRemote)
+        {
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Local,
+                ContentHash = "old", LocalIdentity = VerifiedFileMove.ReadIdentity(path) });
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Remote,
+                DriveFileId = "id", DriveRevisionId = "one" });
+            File.WriteAllText(path, "second edit");
+            await Invoke(h.Engine, "DownloadRemoteFileAsync", file, name, h.Pair, CancellationToken.None, false,
+                new FileRecord { ContentHash = hash, LocalIdentity = VerifiedFileMove.ReadIdentity(path) }, false);
+        }
+        else
+        {
+            await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+            h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(((IReadOnlyList<Change>)new[] { new Change { File = file, FileId = "id" } }, "after"));
+            await h.Engine.TriggerSyncAsync(default);
+            (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("after");
+        }
+        var pending = await h.Store.DeferredDownloadsAsync(h.Pair.Id, default);
+        pending.Should().ContainSingle();
+        await Invoke(h.Engine, "RetryDeferredAsync", h.Pair, pending, Array.Empty<Change>(), CancellationToken.None);
+        File.ReadAllText(path).Should().Be(preferRemote ? "second edit" : "draft");
+        if (preferRemote) File.WriteAllText(path, "draft");
+        else File.Move(path, path + ".saved");
+        await Invoke(h.Engine, "RetryDeferredAsync", h.Pair, pending, Array.Empty<Change>(), CancellationToken.None);
+        File.ReadAllText(path).Should().Be("new");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task DeferredCopy_SurvivesStoreRestartButNotPairReset()
     {
         using var root = new TempDirectory();
         var path = Path.Combine(root.Path, "test.db");
-        var item = new DeferredDownload("id", "doc.txt", "copy.txt");
+        var item = new DeferredDownload("id", "doc.txt", ConflictHash: "draft");
         using (var original = new FileStateStore(path, NullLogger<FileStateStore>.Instance))
         {
             await original.InitializeAsync();
@@ -417,7 +466,8 @@ public sealed class V14FeatureTests
             await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
                 RelativePath = "old.txt", DriveFileId = "id", ContentHash = hash });
         var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain", Md5Checksum = hash };
-        await Assert.ThrowsAsync<IOException>(() => Invoke(h.Engine, "HandleRemoteChangeAsync", file, "new.txt", h.Pair, CancellationToken.None));
+        await Invoke(h.Engine, "HandleRemoteChangeAsync", file, "new.txt", h.Pair, CancellationToken.None);
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
         VerifiedFileMove.ReadIdentity(target).Should().Be(identity);
         foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
             (await h.Store.GetRecordAsync(h.Pair.Id, side, "new.txt")).Should().BeNull();
@@ -462,7 +512,8 @@ public sealed class V14FeatureTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task RemoteMove_RenamesUnchangedCopyOrReportsOccupiedDestination(bool occupied)
+    [InlineData(false, true)]
+    public async Task RemoteMove_RenamesUnchangedCopyOrReportsOccupiedDestination(bool occupied, bool interrupted = false)
     {
         using var temp = new TempDirectory();
         var h = await Engine(temp.Path);
@@ -476,10 +527,12 @@ public sealed class V14FeatureTests
                 RelativePath = "old.txt", DriveFileId = "id", LocalIdentity = side == SyncSide.Local ? VerifiedFileMove.ReadIdentity(source) : null, ContentHash = hash });
         var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain", Md5Checksum = hash,
             ModifiedTimeDateTimeOffset = DateTime.UtcNow };
+        if (interrupted) File.Move(source, target);
         Task Move() => Invoke(h.Engine, "HandleRemoteChangeAsync", file, "new.txt", h.Pair, CancellationToken.None);
         if (occupied)
         {
-            await Assert.ThrowsAsync<IOException>(Move);
+            await Move();
+            (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
             File.ReadAllText(target).Should().Be("mine");
             File.ReadAllText(source).Should().Be("original");
         }
@@ -568,6 +621,36 @@ public sealed class V14FeatureTests
         await Invoke(h.Engine, "HandleLocalDeleteAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Deleted, RelativePath = "SyncIt-Test" }, h.Pair, CancellationToken.None);
         h.Del.Verify(d => d.SubmitAsync(h.Pair, It.IsAny<IReadOnlyList<DeletionRecord>>(),
             It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Rename_HoldsOriginalAndNeverOverwritesNewDriveContent(bool remoteChanged)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var path = Path.Combine(root.Path, "new.txt");
+        File.WriteAllText(path, "same");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        var hash = await HashHelper.ComputeMd5Async(path);
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "old.txt", DriveFileId = "id", ContentHash = hash });
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local,
+            RelativePath = "old.txt", LocalIdentity = VerifiedFileMove.ReadIdentity(path), ContentHash = hash });
+        h.Drive.Setup(d => d.MoveFileAsync("id", "new.txt", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await Task.Yield();
+                Assert.Throws<IOException>(() => File.Move(path, path + ".saved"));
+                return new DriveFile { Id = "id", Name = "new.txt", Md5Checksum = remoteChanged ? "changed" : hash };
+            });
+        await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Renamed,
+            RelativePath = "new.txt", OldRelativePath = "old.txt" }, h.Pair, CancellationToken.None);
+        h.Drive.Invocations.Select(x => x.Method.Name).Should().Equal("MoveFileAsync");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Count.Should().Be(remoteChanged ? 1 : 0);
+        File.Move(path, path + ".saved");
+        await h.Engine.DisposeAsync();
     }
 
     [Theory]

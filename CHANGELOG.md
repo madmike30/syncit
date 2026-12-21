@@ -2,6 +2,8 @@
 
 ## 1.5.0 - Release candidate
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
+- Keep occupied destinations and guarded Prefer Remote retries independent of the Drive cursor. Recover interrupted moves only by matching file identity and bytes.
+- Hold the renamed file through the Drive request and any associated upload. Preserve intervening Drive edits for comparison.
 - Verify the original Windows identity before propagating local file renames. Retry tracked Workspace refreshes and protect the old binary on a case and content update during upgrade.
 - Retry a blocked tracked refresh or case-only rename once the verified original returns.
 - Recheck local bytes before retrying Keep Both after an undo. Direct first-sync collisions without shared history to manual review.

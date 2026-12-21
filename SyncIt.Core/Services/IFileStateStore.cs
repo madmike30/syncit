@@ -2,7 +2,8 @@ using SyncIt.Core.Models;
 
 namespace SyncIt.Core.Services;
 
-public sealed record DeferredDownload(string DriveId, string Path, string? CopyPath = null);
+public sealed record DeferredDownload(string DriveId, string Path, string? CopyPath = null,
+    bool NewDestination = false, string? ConflictHash = null);
 
 /// <summary>
 /// Persistent storage for the baseline file snapshots used by the three-snapshot diff algorithm.

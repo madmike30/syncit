@@ -95,10 +95,18 @@ public sealed class FileStateStore : IFileStateStore
         await ExecuteNonQueryAsync(conn, """
             CREATE TABLE IF NOT EXISTS deferred_downloads (
                 pair TEXT NOT NULL, drive_id TEXT NOT NULL, path TEXT NOT NULL, copy_path TEXT,
+                new_destination INTEGER NOT NULL DEFAULT 0, conflict_hash TEXT,
                 PRIMARY KEY (pair, drive_id)
             ) STRICT;
             """, ct);
 
+        await using var deferredColumns = conn.CreateCommand();
+        deferredColumns.CommandText = "SELECT COUNT(*) FROM pragma_table_info('deferred_downloads') WHERE name='new_destination'";
+        if (Convert.ToInt32(await deferredColumns.ExecuteScalarAsync(ct)) == 0)
+            await ExecuteNonQueryAsync(conn, """
+                ALTER TABLE deferred_downloads ADD COLUMN new_destination INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE deferred_downloads ADD COLUMN conflict_hash TEXT;
+                """, ct);
         _logger.LogDebug("FileStateStore initialized.");
     }
 
@@ -250,10 +258,12 @@ public sealed class FileStateStore : IFileStateStore
     {
         await using var conn = await OpenAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "INSERT OR REPLACE INTO deferred_downloads(pair,drive_id,path,copy_path) VALUES(@p,@id,@path,@copy)";
+        cmd.CommandText = "INSERT OR REPLACE INTO deferred_downloads(pair,drive_id,path,copy_path,new_destination,conflict_hash) VALUES(@p,@id,@path,@copy,@new,@hash)";
         cmd.Parameters.AddWithValue("@p", pairId);
         cmd.Parameters.AddWithValue("@id", item.DriveId);
         cmd.Parameters.AddWithValue("@path", item.Path);
+        cmd.Parameters.AddWithValue("@new", item.NewDestination);
+        cmd.Parameters.AddWithValue("@hash", (object?)item.ConflictHash ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@copy", (object?)item.CopyPath ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -262,12 +272,13 @@ public sealed class FileStateStore : IFileStateStore
     {
         await using var conn = await OpenAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT drive_id,path,copy_path FROM deferred_downloads WHERE pair=@p";
+        cmd.CommandText = "SELECT drive_id,path,copy_path,new_destination,conflict_hash FROM deferred_downloads WHERE pair=@p";
         cmd.Parameters.AddWithValue("@p", pairId);
         var pending = new List<DeferredDownload>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
-            pending.Add(new(reader.GetString(0), reader.GetString(1), reader["copy_path"] as string));
+            pending.Add(new(reader.GetString(0), reader.GetString(1), reader["copy_path"] as string,
+                reader.GetBoolean(3), reader["conflict_hash"] as string));
         return pending;
     }
 
