@@ -175,7 +175,14 @@ public sealed class FileStateStore : IFileStateStore
         await cmd.ExecuteNonQueryAsync();
     }
 
-    public async Task SaveTransferAsync(FileRecord remote, FileRecord local)
+    public Task SaveTransferAsync(FileRecord remote, FileRecord local) =>
+        CommitTransferAsync(remote, local, clearRetry: true);
+
+    // Polling may have recorded a newer revision while the published file was locked.
+    public Task RecoverTransferAsync(FileRecord remote, FileRecord local) =>
+        CommitTransferAsync(remote, local, clearRetry: false);
+
+    private async Task CommitTransferAsync(FileRecord remote, FileRecord local, bool clearRetry)
     {
         if (remote.Side != SyncSide.Remote || local.Side != SyncSide.Local ||
             remote.SyncPairId != local.SyncPairId || remote.RelativePath != local.RelativePath)
@@ -189,9 +196,10 @@ public sealed class FileStateStore : IFileStateStore
             await using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@driveId;
+                DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@driveId AND @clear;
                 DELETE FROM pending_publications WHERE pair=@pair AND path=@path AND identity=@identity;
                 """;
+            cmd.Parameters.AddWithValue("@clear", clearRetry);
             cmd.Parameters.AddWithValue("@path", local.RelativePath);
             cmd.Parameters.AddWithValue("@identity", (object?)local.LocalIdentity ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@pair", remote.SyncPairId);

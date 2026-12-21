@@ -658,6 +658,7 @@ public sealed partial class SyncEngine : ISyncEngine
             }
 
             var deferred = await _stateStore.DeferredDownloadsAsync(pair.Id, ct);
+            var publishing = await _stateStore.PendingPublicationsAsync(pair.Id, ct) ?? [];
             var removals = new List<DeletionRecord>();
             foreach (var change in changes)
             {
@@ -691,6 +692,15 @@ public sealed partial class SyncEngine : ISyncEngine
                 }
 
                 if (!_globFilter.IsIncluded(relativePath, pair)) continue;
+
+                var recovering = publishing.FirstOrDefault(x => x.Remote.DriveFileId == change.FileId);
+                if (recovering != null && change.FileId != null)
+                {
+                    if (relativePath != recovering.Local.RelativePath || string.IsNullOrEmpty(change.File.HeadRevisionId) ||
+                        change.File.HeadRevisionId != recovering.Remote.DriveRevisionId)
+                        await _stateStore.DeferDownloadAsync(pair.Id, new(change.FileId, recovering.Local.RelativePath), ct);
+                    continue;
+                }
 
                 // A move can be undone without changing the Drive revision. Resolve
                 // only the observed hold, even when the change is an upload echo.
@@ -1343,24 +1353,28 @@ public sealed partial class SyncEngine : ISyncEngine
         using var destinationParent = PinnedDirectory.Open(Path.GetDirectoryName(localAbsPath)!);
 
         // A pre-upgrade remote ID alone is not evidence that SyncIt wrote this file.
-        if (GoogleDocExportMap.IsGoogleDoc(file.MimeType) && Path.Exists(localAbsPath) &&
-            !await IsUnchangedExportAsync(pair, relativePath, localAbsPath, file.Id, ct))
+        var trackedRemote = file.Id is null ? null :
+            await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id);
+        if (GoogleDocExportMap.IsGoogleDoc(file.MimeType) && Path.Exists(localAbsPath))
         {
-            if (pair.ExportGoogleDocs && file.Id != null &&
-                await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id) is { IsDeleted: false } trackedExport &&
-                PathKey.Comparer.Equals(trackedExport.RelativePath, relativePath) &&
-                await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, trackedExport.RelativePath) is
-                    { IsDeleted: false, LocalIdentity: not null, ContentHash: not null } exported &&
-                exported.DriveFileId == file.Id && exported.LocalIdentity != FileRecord.LegacyIdentity)
-                await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, trackedExport.RelativePath), ct);
-            await ReportOccupiedExportAsync(pair, relativePath);
-            return;
+            if (!pair.ExportGoogleDocs) return;
+            var savedPath = trackedRemote is { IsDeleted: false } && PathKey.Comparer.Equals(trackedRemote.RelativePath, relativePath)
+                ? trackedRemote.RelativePath : relativePath;
+            if (!await IsUnchangedExportAsync(pair, savedPath, localAbsPath, file.Id, ct))
+            {
+                if (file.Id != null && trackedRemote is { IsDeleted: false } && savedPath == trackedRemote.RelativePath &&
+                    await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, savedPath) is
+                        { IsDeleted: false, LocalIdentity: not null, ContentHash: not null } exported &&
+                    exported.DriveFileId == file.Id && exported.LocalIdentity != FileRecord.LegacyIdentity)
+                    await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, savedPath), ct);
+                await ReportOccupiedExportAsync(pair, relativePath);
+                return;
+            }
         }
 
         // Case-only rename on Drive ("notes.txt" -> "Notes.txt"): rename the local file too.
         // Windows treats both names as the same file, so the normal rename path missed it.
-        if (file.Id is not null &&
-            await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id) is { } byId &&
+        if (file.Id is not null && trackedRemote is { } byId &&
             _globFilter.IsIncluded(byId.RelativePath, pair) && PathKey.IsCaseOnlyChange(byId.RelativePath, relativePath))
         {
             var oldAbs = PathHelper.ToAbsolute(pair.LocalPath, byId.RelativePath);
@@ -1415,7 +1429,7 @@ public sealed partial class SyncEngine : ISyncEngine
         // An occupied name blocks this Drive item only, never the rest of the page.
         if (file.Id is not null && (remoteBaseline is null || remoteBaseline.DriveFileId != file.Id))
         {
-            var old = await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id);
+            var old = trackedRemote;
             var moved = old is not null && !PathKey.Comparer.Equals(old.RelativePath, relativePath);
             if (file.MimeType == "application/vnd.google-apps.folder")
             {
@@ -1708,6 +1722,8 @@ public sealed partial class SyncEngine : ISyncEngine
         {
             if (_deletionCoordinator.FrozenCount > 0) return;
             if (changed.Contains(item.DriveId)) continue;
+            if ((await _stateStore.PendingPublicationsAsync(pair.Id, ct))?.Any(x => x.Remote.DriveFileId == item.DriveId) == true)
+                continue;
             try
             {
                 if (!_globFilter.IsIncluded(item.Path, pair)) continue;
@@ -1749,8 +1765,20 @@ public sealed partial class SyncEngine : ISyncEngine
                 var actual = await _driveService.GetRelativePathAsync(item.DriveId, pair.RemoteFolderId, ct);
                 if (actual is null) continue;
                 var livePath = GetRemoteSyncRelativePath(file, actual);
-                if (livePath is null || !PathKey.Comparer.Equals(livePath, item.Path) ||
-                    !_globFilter.IsIncluded(livePath, pair)) continue;
+                if (livePath is null || !_globFilter.IsIncluded(livePath, pair) ||
+                    livePath.StartsWith("My Drive/", StringComparison.OrdinalIgnoreCase) ||
+                    livePath.StartsWith("My Drive\\", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!PathKey.Comparer.Equals(livePath, item.Path))
+                {
+                    await HandleRemoteChangeAsync(file, livePath, pair, ct);
+                    continue;
+                }
+                if (livePath == item.Path && !string.IsNullOrEmpty(file.HeadRevisionId) &&
+                    file.HeadRevisionId == baseline.DriveRevisionId)
+                {
+                    await _stateStore.ForgetDownloadAsync(pair.Id, item.DriveId, ct);
+                    continue;
+                }
                 // A deferred conflict is a reason to compare again, not a decision to upload.
                 // Undoing a local edit leaves only Drive changed, even with the original mtime.
                 var current = await BuildLocalRecordAsync(pair.Id, item.Path, path);
@@ -1816,15 +1844,24 @@ public sealed partial class SyncEngine : ISyncEngine
                 var local = item.Local;
                 if (!_globFilter.IsIncluded(local.RelativePath, pair)) continue;
                 var path = PathHelper.ToAbsolute(pair.LocalPath, local.RelativePath);
-                if (local.LocalIdentity != null && VerifiedFileMove.ReadIdentity(path) == local.LocalIdentity)
+                try
                 {
+                    if (local.LocalIdentity is null) continue;
+                    using var read = IOFile.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (VerifiedFileMove.ReadIdentity(path) != local.LocalIdentity)
+                    {
+                        await ReportCollisionAsync(pair, local.RelativePath, "Interrupted download was replaced. Review both copies.");
+                        continue;
+                    }
                     if (string.Equals(local.ContentHash, await HashHelper.ComputeMd5Async(path, ct), StringComparison.OrdinalIgnoreCase))
-                        await _stateStore.SaveTransferAsync(item.Remote, local);
+                        await _stateStore.RecoverTransferAsync(item.Remote, local);
                     else
                         await ReportCollisionAsync(pair, local.RelativePath, "Interrupted download was edited. Review the local and Drive copies.");
                 }
-                else if (local.LocalIdentity != null)
-                    await _stateStore.DiscardPublicationAsync(pair.Id, local.RelativePath, local.LocalIdentity);
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(ex, "Interrupted download unavailable. Retrying {Path} next cycle.", local.RelativePath);
+                }
             }
         }
         finally { _publicationLock.Release(); }

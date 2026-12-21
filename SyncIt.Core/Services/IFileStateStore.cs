@@ -31,6 +31,7 @@ public interface IFileStateStore : IDisposable
     Task DiscardPublicationAsync(string pairId, string path, string identity);
     /// <summary>Commit both transfer baselines and clear the corresponding retry atomically.</summary>
     Task SaveTransferAsync(FileRecord remote, FileRecord local);
+    Task RecoverTransferAsync(FileRecord remote, FileRecord local);
 
     /// <summary>Update only the mtime of an existing record (content unchanged).</summary>
     Task UpdateMtimeAsync(string syncPairId, SyncSide side, string relativePath, DateTime newMtime);

@@ -3,6 +3,7 @@
 ## 1.5.0 - Release candidate
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
 - Protect originals through refresh publication and state commit. Keep conflicting edits outside automatic cleanup.
+- Recover locked publications independently and preserve newer retries. Resolve Workspace case changes through the saved export path.
 - Recover interrupted publication by staged Windows identity and bytes before polling or startup comparison. Hold watcher uploads during deferred refreshes.
 - Release a stale destination hold when Drive confirms a return to the original tracked path, including unchanged revisions.
 - Detect incoming Drive moves before the next poll by comparing the discovered ID to its previous path, even when bytes match.

@@ -445,6 +445,11 @@ public sealed class V14FeatureTests
         var local = new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local, RelativePath = "test.txt",
             LocalIdentity = VerifiedFileMove.ReadIdentity(path), ContentHash = remote.ContentHash };
         await h.Store.StagePublicationAsync(new(remote, local), default);
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Invoke(h.Engine, "RecoverPublicationsAsync", h.Pair, CancellationToken.None);
+            (await h.Store.PendingPublicationsAsync(h.Pair.Id, default)).Should().ContainSingle();
+        }
         var ev = new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Modified, RelativePath = "test.txt" };
         await Invoke(h.Engine, "HandleLocalChangeAsync", ev, h.Pair, CancellationToken.None);
         await h.Engine.TriggerSyncAsync(default);
@@ -812,8 +817,10 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
-    [Fact]
-    public async Task TrackedExport_RetriesAfterOriginalBytesReturn()
+    [Theory]
+    [InlineData("Notes")]
+    [InlineData("notes")]
+    public async Task TrackedExport_RetriesAfterOriginalBytesReturn(string liveName)
     {
         using var root = new TempDirectory();
         var h = await Engine(root.Path, p => p.ExportGoogleDocs = true);
@@ -824,19 +831,20 @@ public sealed class V14FeatureTests
             DriveFileId = "id", ContentHash = await HashHelper.ComputeMd5Async(path), LocalIdentity = VerifiedFileMove.ReadIdentity(path) });
         await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Remote,
             DriveFileId = "id", DriveRevisionId = "one" });
-        var file = new DriveFile { Id = "id", Name = "Notes", MimeType = "application/vnd.google-apps.document", HeadRevisionId = "two" };
-        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync("Notes");
+        var file = new DriveFile { Id = "id", Name = liveName, MimeType = "application/vnd.google-apps.document", HeadRevisionId = "two" };
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(liveName);
         h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
         h.Drive.Setup(d => d.ExportGoogleDocAsync("id", It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
             .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.Write("new"u8))
             .Returns(Task.CompletedTask);
         File.WriteAllText(path, "draft");
-        await Invoke(h.Engine, "HandleRemoteChangeAsync", file, name, h.Pair, CancellationToken.None);
+        await Invoke(h.Engine, "HandleRemoteChangeAsync", file, liveName + ".docx", h.Pair, CancellationToken.None);
         var pending = await h.Store.DeferredDownloadsAsync(h.Pair.Id, default);
         pending.Should().ContainSingle();
         File.ReadAllText(path).Should().Be("draft");
         File.WriteAllText(path, "old");
         await Invoke(h.Engine, "RetryDeferredAsync", h.Pair, pending, Array.Empty<Change>(), CancellationToken.None);
+        Directory.GetFiles(root.Path).Select(Path.GetFileName).Should().Contain(liveName + ".docx");
         File.ReadAllText(path).Should().Be("new");
         (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
         await h.Engine.DisposeAsync();
