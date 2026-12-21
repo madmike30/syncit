@@ -217,6 +217,27 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task StartupApproval_CannotTrashDriveFolderEvenWithMatchingBaseline()
+    {
+        _pair.LocalPath = Path.GetTempPath();
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: Guid.NewGuid().ToString(), graceCycles: 0);
+        item.DriveFileId = "folder";
+        item.TriggerReason = "MissingAtStartup";
+        var baseline = TestHelpers.CreateFileRecord(relativePath: item.RelativePath, side: item.Side, modifiedUtc: item.ModifiedUtc);
+        baseline.DriveFileId = item.DriveFileId;
+        await _stateStore.UpsertRecordAsync(baseline);
+        await _journal.RecordAsync(item);
+        _mockDrive.Setup(d => d.GetFileAsync("folder", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Google.Apis.Drive.v3.Data.File { Id = "folder", MimeType = "application/vnd.google-apps.folder",
+                ModifiedTimeDateTimeOffset = item.ModifiedUtc });
+        _mockDrive.Setup(d => d.GetRelativePathAsync("folder", _pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(item.RelativePath);
+        await _coordinator.ExecuteApprovedAsync(_pair);
+        _mockDrive.Verify(d => d.TrashFileAsync("folder", It.IsAny<CancellationToken>()), Times.Never);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
+    }
+
+    [Fact]
     public async Task ReappearedLocalFile_PreventsDriveTrash()
     {
         var path = Path.GetTempFileName();

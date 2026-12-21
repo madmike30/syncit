@@ -87,6 +87,37 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task HeldStartup_WaitsThenComparesNewFilesBeforeLiveEvents()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.SelectedSubfolders.Clear();
+        var path = Path.Combine(root.Path, "same.txt");
+        await File.WriteAllTextAsync(path, "existing");
+        var remote = new Google.Apis.Drive.v3.Data.File { Id = "same", Name = "same.txt", MimeType = "text/plain",
+            Md5Checksum = await HashHelper.ComputeMd5Async(path), Size = 8, ModifiedTimeDateTimeOffset = DateTime.UtcNow };
+        var compared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        _mockDrive.Setup(d => d.GetFileAsync(_pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(remote);
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("cursor");
+        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, SyncSide.Local)).ReturnsAsync(1);
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Local, It.IsAny<CancellationToken>())).Returns(StreamRecords());
+        _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(1);
+        _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(ListFilesWithPaths((remote, "same.txt")));
+        _mockStateStore.Setup(s => s.UpsertRecordAsync(It.Is<FileRecord>(r => r.DriveFileId == "same")))
+            .Callback(() => compared.TrySetResult()).Returns(Task.CompletedTask);
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await _engine.StartAsync(_pair, ct.Token);
+        compared.Task.IsCompleted.Should().BeFalse();
+        _mockChangeQueue.Verify(q => q.Enqueue(It.IsAny<ChangeEvent>()), Times.Never);
+        _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(0);
+        await compared.Task.WaitAsync(ct.Token);
+        _mockDrive.Verify(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()), Times.Once);
+        await ct.CancelAsync();
+    }
+
+    [Fact]
     public async Task RemoteFailure_DoesNotAdvanceChangeToken()
     {
         _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");

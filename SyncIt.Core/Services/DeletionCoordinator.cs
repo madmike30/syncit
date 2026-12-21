@@ -210,13 +210,16 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         if (remote is null || remote.Trashed == true || remote.Id != del.DriveFileId) return false;
         var relative = await _driveService.GetRelativePathAsync(del.DriveFileId, pair.RemoteFolderId, ct);
         if (!string.Equals(relative, del.RelativePath, StringComparison.OrdinalIgnoreCase)) return false;
-        if (del.TriggerReason == "FolderDeletedLocally")
+        if (remote.MimeType == "application/vnd.google-apps.folder")
         {
-            // Never trash a folder that still contains items, including untracked children.
+            // A startup path is never authority to trash a container.
+            if (del.TriggerReason != "FolderDeletedLocally") return false;
             await foreach (var child in _driveService.ListFilesAsync(del.DriveFileId, ct))
                 return false;
             return true;
         }
+        if (del.TriggerReason == "FolderDeletedLocally") return false;
+        // File decisions have to match the reviewed baseline.
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
         return baseline is { IsDeleted: false } && baseline.DriveFileId == del.DriveFileId &&
             baseline.ModifiedUtc == del.ModifiedUtc && remote.ModifiedTimeDateTimeOffset?.UtcDateTime == del.ModifiedUtc;

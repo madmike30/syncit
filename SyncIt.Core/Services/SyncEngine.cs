@@ -47,6 +47,7 @@ public sealed partial class SyncEngine : ISyncEngine
     private CancellationTokenSource? _internalCts;
     private Task? _consumerTask;
     private Task? _pollTask;
+    private Task _startupWork = Task.CompletedTask;
     private SyncState _state = SyncState.Idle;
     private int _paused; // 0 = running, 1 = paused (accessed via Interlocked/Volatile)
     private string? _lastError;
@@ -215,6 +216,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
         // Step 5: Initial sync if no baseline exists, otherwise reconcile
         var baselineCount = await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Local);
+        Func<CancellationToken, Task>? deferred = null;
         try
         {
             if (baselineCount == 0)
@@ -222,6 +224,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 SetState(SyncState.Syncing, "Initial sync...");
                 await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
                 if (_deletionCoordinator.FrozenCount == 0) await InitialSyncAsync(pair, ct);
+                else deferred = token => InitialSyncAsync(pair, token);
             }
             else
             {
@@ -229,7 +232,9 @@ public sealed partial class SyncEngine : ISyncEngine
                 // FSW only catches live events — files created/modified/deleted while we were
                 // down are invisible without this scan.
                 SetState(SyncState.Syncing, "Reconciling...");
-                await ReconcileLocalChangesAsync(pair, ct);
+                var pending = await ReconcileLocalChangesAsync(pair, ct);
+                if (pending.Count > 0)
+                    deferred = token => ReconcileNewFilesViaInitialSyncAsync(pair, pending, token);
             }
         }
         catch (OperationCanceledException) { throw; }
@@ -248,10 +253,16 @@ public sealed partial class SyncEngine : ISyncEngine
         // Link the external ct with our internal CTS so DisposeAsync can cancel both
         _internalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var linkedCt = _internalCts.Token;
+        if (deferred is not null)
+            _startupWork = WaitForReviewAndCompareAsync(deferred, linkedCt);
 
         _consumerTask = Task.Run(async () =>
         {
-            try { await ConsumeChangesAsync(pair, linkedCt); }
+            try
+            {
+                await _startupWork;
+                await ConsumeChangesAsync(pair, linkedCt);
+            }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
@@ -262,7 +273,11 @@ public sealed partial class SyncEngine : ISyncEngine
 
         _pollTask = Task.Run(async () =>
         {
-            try { await PollRemoteLoopAsync(pair, linkedCt); }
+            try
+            {
+                await _startupWork;
+                await PollRemoteLoopAsync(pair, linkedCt);
+            }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
@@ -272,6 +287,13 @@ public sealed partial class SyncEngine : ISyncEngine
         }, linkedCt);
 
         _logger.LogInformation("Sync engine started for pair '{Id}'.", pair.Id);
+    }
+
+    private async Task WaitForReviewAndCompareAsync(Func<CancellationToken, Task> compare, CancellationToken ct)
+    {
+        while (IsHeld()) await Task.Delay(250, ct);
+        ct.ThrowIfCancellationRequested();
+        await compare(ct);
     }
 
     public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
@@ -295,7 +317,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     public async Task TriggerSyncAsync(CancellationToken ct)
     {
-        if (!IsHeld()) await RunSyncCycleAsync(_pair, ct);
+        if (_startupWork.IsCompletedSuccessfully && !IsHeld()) await RunSyncCycleAsync(_pair, ct);
     }
 
     /// <summary>ID of the pair this engine syncs.</summary>
@@ -783,7 +805,7 @@ public sealed partial class SyncEngine : ISyncEngine
     /// Compares baseline records against actual filesystem state and enqueues
     /// synthetic events for any discrepancies.
     /// </summary>
-    private async Task ReconcileLocalChangesAsync(SyncPair pair, CancellationToken ct)
+    private async Task<List<(string absPath, string rel)>> ReconcileLocalChangesAsync(SyncPair pair, CancellationToken ct)
     {
         _logger.LogInformation("Reconciling local changes for pair '{Id}'...", pair.Id);
         int deleted = 0, modified = 0;
@@ -808,7 +830,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (SyncModePolicy.PropagatesLocalDeletes(pair))
                 {
                     var remote = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, rec.RelativePath);
-                    if (remote is { IsDeleted: false, DriveFileId: not null })
+                    if (remote is { IsDeleted: false, DriveFileId: not null } && remote.MimeType != "application/vnd.google-apps.folder")
                         missing.Add(new DeletionRecord
                         {
                             SyncPairId = pair.Id, Side = SyncSide.Remote, RelativePath = rec.RelativePath,
@@ -840,7 +862,7 @@ public sealed partial class SyncEngine : ISyncEngine
             await _deletionCoordinator.SubmitAsync(pair, missing, ct);
         else
             await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
-        // Continue inventory while held. Queue new files for the consumer, which waits for review.
+        // Keep the inventory intact across a hold so new files still get a remote comparison.
         // 2. Check for new local files not in baseline.
         // Instead of blindly uploading, run through initial-sync logic (check Drive first)
         // to avoid re-uploading files that already exist remotely (e.g. newly added subfolder).
@@ -876,19 +898,14 @@ public sealed partial class SyncEngine : ISyncEngine
             _logger.LogInformation(
                 "Reconciliation found {New} new local files for pair '{Id}' — running initial sync for them.",
                 newLocalFiles.Count, pair.Id);
-            if (_deletionCoordinator.FrozenCount == 0)
-                await ReconcileNewFilesViaInitialSyncAsync(pair, newLocalFiles, ct);
-            else
-                foreach (var (_, rel) in newLocalFiles)
-                    _changeQueue.Enqueue(new ChangeEvent
-                    {
-                        SyncPairId = pair.Id, Side = SyncSide.Local, Kind = ChangeKind.Created, RelativePath = rel
-                    });
+            if (_deletionCoordinator.FrozenCount > 0) return newLocalFiles;
+            await ReconcileNewFilesViaInitialSyncAsync(pair, newLocalFiles, ct);
         }
         else if (deleted + modified == 0)
         {
             _logger.LogDebug("Reconciliation: no local changes detected for pair '{Id}'.", pair.Id);
         }
+        return [];
     }
 
     /// <summary>
@@ -904,7 +921,11 @@ public sealed partial class SyncEngine : ISyncEngine
         const int maxConcurrency = 8;
 
         // Determine which subfolders contain new files and list remote files for them
-        var folders = newLocalFiles.Select(f => f.rel.Split('/')[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        newLocalFiles.RemoveAll(f => !IOFile.Exists(f.absPath) || !_globFilter.IsIncluded(f.rel, pair));
+        if (newLocalFiles.Count == 0) return;
+        var folders = newLocalFiles.Any(f => !f.rel.Contains('/'))
+            ? Array.Empty<string>()
+            : newLocalFiles.Select(f => f.rel.Split('/')[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var remoteFiles = await ScanRemoteAsync(pair, folders, ct);
         _logger.LogInformation("Reconciliation: found {Remote} remote files for comparison.", remoteFiles.Count);
 
