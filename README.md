@@ -45,7 +45,7 @@ A lightweight, bidirectional Google Drive sync tool for Windows. Keep a local fo
 - **Recovers from network outages on its own** — shows "Offline - retrying", backs off, and retries immediately when the network returns or the PC wakes from sleep
 - **Clear account per folder** — colour badge, `Google Drive · account` title and Drive location on every folder card, account column in activity
 - **Pause per folder or per account**, and a **sync schedule** (active hours)
-- **Backup only mode** — PC → Drive, never changes files on the PC; keep deleted files on Drive
+- **Backup only mode** — PC → Drive, only explicit restores download files; keep deleted files on Drive
 - **Notifications** for conflicts, deletions and mass-deletion protection (can be turned off)
 - **Map a folder to any My Drive folder** (e.g. `My Drive / Work`), not only the drive root
 - **Preview & check health** compares metadata for enabled pairs and flags duplicate Drive names. It does not resolve duplicates or verify matching file contents.
@@ -75,7 +75,7 @@ Google Drive for desktop is the right choice for most people. SyncIt is for peop
 | Docs/Sheets/Slides **exported to .docx/.xlsx/.pptx** so they open offline in Office | ✅ | Shortcut files that open in the browser |
 | Explorer status icons | ✅ | ✅ |
 | Bandwidth limits | ✅ | ✅ |
-| **Backup-only folders** (PC → Drive, never touches local files) | ✅ per folder | ❌ ("Computers" backup is separate and not per-folder configurable) |
+| **Backup-only folders** (PC → Drive, no automatic downloads) | ✅ per folder | ❌ ("Computers" backup is separate and not per-folder configurable) |
 | **Sync schedule** (active hours) | ✅ | ❌ |
 | **Pause per folder or per account** | ✅ | Pause all only |
 | **Recovers on its own after network loss / sleep** with an "Offline - retrying" status | ✅ | ✅ |

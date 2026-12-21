@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Preserve tracked Drive removals across interrupted scans, allow explicit backup restores and ignore excluded history in empty-root checks.
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
 - Protect originals through refresh publication and state commit. Keep conflicting edits outside automatic cleanup.
 - Clarify that folder removal propagation from 1.4 is retired.

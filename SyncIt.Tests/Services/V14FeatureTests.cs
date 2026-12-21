@@ -1094,6 +1094,21 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task EmptyRoot_OnlyExcludedHistoryDoesNotHaltStartup()
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path, p => { p.SelectedSubfolders.Clear(); p.CloudOnlyPaths = ["cloud"]; });
+        var journal = await TestHelpers.CreateInMemoryDeletionJournalAsync();
+        var safety = new DeletionSafetyValidator(h.Config, h.Store, journal, NullLogger<DeletionSafetyValidator>.Instance);
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local,
+            RelativePath = "cloud/missing.txt", DriveFileId = "id" });
+        (await safety.CheckLocalFolderAsync(h.Pair)).EmptyRoot.Should().BeFalse();
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local,
+            RelativePath = "wanted.txt", DriveFileId = "other" });
+        (await safety.CheckLocalFolderAsync(h.Pair)).EmptyRoot.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task EmptyRoot_ReviewsMissingItemsWithoutStartingSync()
     {
         using var temp = new TempDirectory();

@@ -856,6 +856,20 @@ public sealed partial class SyncEngine : ISyncEngine
         _logger.LogInformation("Initial sync: found {Remote} remote files for pair '{Id}'.", remoteFiles.Count, pair.Id);
 
         if (TransferBlocked()) return;
+        // A resumed or expired inventory can omit tracked files after Drive
+        // trash or a move. Preserve their IDs for change processing.
+        var tracked = new HashSet<string>(PathKey.Comparer);
+        var previousPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Remote) > 0)
+        {
+            await foreach (var record in _stateStore.StreamRecordsAsync(pair.Id, SyncSide.Remote, ct))
+            {
+                if (record.IsDeleted) continue;
+                tracked.Add(record.RelativePath);
+                if (record.DriveFileId is { } id) previousPaths[id] = record.RelativePath;
+            }
+        }
+
         // Collect local files and categorize them
         var localFiles = new HashSet<string>(PathKey.Comparer);
         var toUpload = new List<(string absPath, string rel)>();
@@ -870,7 +884,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             if (remoteNames.TryGetValue(rel, out var drivePath))
                 toBothExist.Add((absPath, drivePath, remoteFiles[drivePath]));
-            else
+            else if (!tracked.Contains(rel))
                 toUpload.Add((absPath, rel));
         }
 
@@ -892,7 +906,7 @@ public sealed partial class SyncEngine : ISyncEngine
             localFiles.Add(rel);
 
             if (TransferBlocked()) return;
-            if (!remoteFiles.ContainsKey(rel))
+            if (!remoteFiles.ContainsKey(rel) && !tracked.Contains(rel))
             {
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, rel.Replace('/', Path.DirectorySeparatorChar), ct);
                 LogActivity(ActivityType.FolderCreated, rel, details: "Folder synced to Drive");
@@ -914,7 +928,15 @@ public sealed partial class SyncEngine : ISyncEngine
         // Download remote-only files (parallel, bounded concurrency)
         var toDownload = remoteFiles.Where(r => !localFiles.Contains(r.Key)).ToList();
         await Parallel.ForEachAsync(toDownload, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => { if (!TransferBlocked()) await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token); });
+            async (item, token) =>
+            {
+                if (TransferBlocked()) return;
+                if (item.Value.Id is { } id && previousPaths.TryGetValue(id, out var oldPath) &&
+                    !PathKey.Comparer.Equals(oldPath, item.Key) && item.Value.MimeType != "application/vnd.google-apps.folder")
+                    await HandleRemoteChangeAsync(item.Value, item.Key, pair, token);
+                else
+                    await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token);
+            });
 
         if (TransferBlocked()) return;
         // Batch-set all synced files and folders to Synced overlay state (background: thousands of files
@@ -2000,7 +2022,7 @@ public sealed partial class SyncEngine : ISyncEngine
         CancellationToken ct, bool restore = false, FileRecord? conflictLocal = null, bool conflictCopy = false,
         bool explicitRestore = false)
     {
-        if (!SyncModePolicy.AllowsDownload(pair))
+        if (!explicitRestore && !SyncModePolicy.AllowsDownload(pair))
         {
             _logger.LogDebug("Backup mode: not downloading '{Path}'.", relativePath);
             return false;

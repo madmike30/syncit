@@ -122,6 +122,13 @@ public sealed class DeletionSafetyValidator
 
         if (localFileCount == 0)
         {
+            // Excluded paths keep their history but are not expected on this PC.
+            var filter = new GlobFilter();
+            baselineCount = 0;
+            await foreach (var record in _store.StreamRecordsAsync(pair.Id, SyncSide.Local, ct))
+                if (!record.IsDeleted && filter.IsIncluded(record.RelativePath, pair)) baselineCount++;
+            if (baselineCount == 0) return StartupCheckResult.Ok();
+
             // The folder appears to be empty but we have N baseline records.
             // This is very suspicious — could be wrong folder configured.
             _logger.LogError(

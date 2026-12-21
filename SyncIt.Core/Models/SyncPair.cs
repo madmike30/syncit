@@ -103,6 +103,6 @@ public enum SyncMode
 {
     /// <summary>Changes flow both ways.</summary>
     TwoWay,
-    /// <summary>PC → Drive only. Nothing on the PC is ever downloaded, overwritten or deleted.</summary>
+    /// <summary>PC → Drive only. Only an explicit restore may download a missing file.</summary>
     BackupOnly,
 }

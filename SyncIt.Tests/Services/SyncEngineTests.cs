@@ -265,8 +265,31 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RestoreGoogleDocument_UsesLocalExportExtension()
+    public async Task ResumedInventory_DoesNotRecreateTrackedFileMissingFromDrive()
     {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.SelectedSubfolders.Clear();
+        File.WriteAllText(Path.Combine(root.Path, "known.txt"), "known");
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(ListFilesWithPaths());
+        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, SyncSide.Remote)).ReturnsAsync(1);
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Remote, It.IsAny<CancellationToken>()))
+            .Returns(StreamRecords(new FileRecord { SyncPairId = _pair.Id, Side = SyncSide.Remote,
+                RelativePath = "known.txt", DriveFileId = "original" }));
+        var scan = typeof(SyncEngine).GetMethod("InitialSyncAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        _mockDrive.Invocations.Should().NotContain(call => call.Method.Name.Contains("Upload"));
+    }
+
+    [Theory]
+    [InlineData(SyncMode.BackupOnly)]
+    [InlineData(SyncMode.TwoWay)]
+    public async Task RestoreGoogleDocument_UsesLocalExportExtension(SyncMode mode)
+    {
+        _pair.Mode = mode;
         using var root = new TempDirectory();
         _pair.LocalPath = root.Path;
         _pair.ExportGoogleDocs = true;
