@@ -20,6 +20,7 @@ public record class DeletionRecord
     public string    RelativePath  { get; set; } = string.Empty;
     public SyncSide  Side          { get; set; }
     public string?   DriveFileId   { get; set; }
+    internal string? LocalIdentity { get; init; }
     public long      SizeBytes     { get; set; }
     public DateTime  ModifiedUtc   { get; set; }
 

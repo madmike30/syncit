@@ -1,6 +1,8 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Bind queued local trash moves to the Windows volume and file ID. Cancel stale or unverifiable moves even for identical replacement bytes.
+- Let normal retention prune archived read-only exports while keeping the active export preference intact.
 - Protect concurrent local saves during Workspace refresh. Stage the new export, move only verified prior bytes to local trash, and never overwrite a replacement.
 - Bind new local Workspace exports to source ID and byte checksum. Keep legacy exports intact on Drive edits or removal.
 - Preserve unrelated local files across Workspace export collisions, restarts and rescans.

@@ -82,6 +82,11 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         if (!_trashManager.IsSameVolume(PathHelper.Expand(pair.LocalPath)))
             pendingDeletions = pendingDeletions.Select(d => d.Side == SyncSide.Local
                 ? d with { TriggerReason = "OtherVolume:" + d.TriggerReason } : d).ToArray();
+        // Bind the journal entry to this Windows file, even across a restart. Another
+        // file with the same main stream may have different named streams or metadata.
+        pendingDeletions = pendingDeletions.Select(d => d.Side == SyncSide.Local && !d.ManualOnly
+            ? d with { LocalIdentity = VerifiedFileMove.ReadIdentity(PathHelper.ToAbsolute(pair.LocalPath, d.RelativePath)) }
+            : d).ToArray();
         var validation = await _validator.ValidateAsync(pair, pendingDeletions, ct);
 
         if (validation.ShouldFreeze || FrozenCount > 0 ||
@@ -206,9 +211,9 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
         if (baseline is null || baseline.IsDeleted) return null;
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
-        if (string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
+        if (del.LocalIdentity is null || string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
         return await _trashManager.MoveVerifiedAsync(pair.Id, path, del.RelativePath, baseline.ContentHash,
-            move => _atomicWriter.CommitMove(path, null, move), ct);
+            move => _atomicWriter.CommitMove(path, null, move), ct, del.LocalIdentity);
     }
 
     public async Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct = default)

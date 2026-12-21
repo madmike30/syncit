@@ -44,10 +44,30 @@ internal sealed class PinnedDirectory : IDisposable
 
 internal static class VerifiedFileMove
 {
+    internal static string? ReadIdentity(string path)
+    {
+        const uint readAttributes = 0x80, openExisting = 3;
+        using var handle = CreateFileW(path, readAttributes, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, openExisting, 0, IntPtr.Zero);
+        return handle.IsInvalid || !MatchesPath(handle, path) ? null : ReadIdentity(handle);
+    }
+
+    private static string? ReadIdentity(SafeFileHandle handle)
+    {
+        // FILE_ID_INFO contains the volume serial and 128-bit file ID.
+        const int fileIdInfo = 18;
+        var info = new byte[24];
+        return GetFileInformationByHandleEx(handle, fileIdInfo, info, info.Length)
+            ? Convert.ToHexString(info) : null;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int type, [Out] byte[] info, int size);
+
     // Hash and rename through one Windows handle. Deny writers and replacement throughout.
     // A sharing violation or cross-volume destination must never fall back to a path-based move.
     internal static async Task<string?> TryMoveAsync(string path, Func<string> destinationPath,
-        string expectedHash, Action<Action> commit, CancellationToken ct)
+        string expectedHash, Action<Action> commit, CancellationToken ct, string? expectedIdentity = null)
     {
         const uint readAndDelete = 0x80000000 | 0x00010000;
         const uint openExisting = 3;
@@ -55,7 +75,7 @@ internal static class VerifiedFileMove
         if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         // A symlink or junction may resolve to an unrelated file. Check the actual open handle,
         // not a second path lookup. Normal Cloud Files placeholders resolve to their own path.
-        if (!MatchesPath(handle, path)) return null;
+        if (!MatchesPath(handle, path) || (expectedIdentity is not null && ReadIdentity(handle) != expectedIdentity)) return null;
         using var file = new FileStream(handle, FileAccess.Read);
         var hash = await System.Security.Cryptography.MD5.HashDataAsync(file, ct);
         if (!string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase)) return null;

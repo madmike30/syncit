@@ -58,6 +58,9 @@ public sealed class DeletionJournal : IDisposable
                 grace_cycles   INTEGER NOT NULL DEFAULT 0
             ) STRICT;
 
+            CREATE TABLE IF NOT EXISTS deletion_local_files (
+                id TEXT PRIMARY KEY, local_identity TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS deletion_scopes (
                 pair_id TEXT PRIMARY KEY, scope TEXT NOT NULL
             ) STRICT;
@@ -186,6 +189,8 @@ public sealed class DeletionJournal : IDisposable
             VALUES
                 (@id, @pair, @path, @side, @driveId, @size, @mtime, @sched, @exec,
                  @reason, @status, @trash, @grace);
+            INSERT INTO deletion_local_files(id, local_identity)
+                SELECT @id, @identity WHERE @identity IS NOT NULL;
             """;
         using var tx = conn.BeginTransaction();
         cmd.Transaction = tx;
@@ -280,7 +285,7 @@ public sealed class DeletionJournal : IDisposable
         await using var conn = await OpenAsync(ct);
         await using var cmd  = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT * FROM deletion_records
+            SELECT * FROM deletion_records LEFT JOIN deletion_local_files USING(id)
             WHERE sync_pair_id=@p AND status=@pending AND grace_cycles <= 0
             ORDER BY scheduled_utc;
             """;
@@ -330,7 +335,7 @@ public sealed class DeletionJournal : IDisposable
         await using var conn = await OpenAsync(ct);
         await using var cmd  = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT * FROM deletion_records
+            SELECT * FROM deletion_records LEFT JOIN deletion_local_files USING(id)
             WHERE sync_pair_id=@p AND status=@frozen ORDER BY scheduled_utc;
             """;
         cmd.Parameters.AddWithValue("@p",      syncPairId);
@@ -365,6 +370,7 @@ public sealed class DeletionJournal : IDisposable
     private static void AddParams(SqliteCommand cmd, DeletionRecord r)
     {
         cmd.Parameters.AddWithValue("@id",     r.Id);
+        cmd.Parameters.AddWithValue("@identity", (object?)r.LocalIdentity ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@pair",   r.SyncPairId);
         cmd.Parameters.AddWithValue("@path",   r.RelativePath);
         cmd.Parameters.AddWithValue("@side",   (int)r.Side);
@@ -382,6 +388,7 @@ public sealed class DeletionJournal : IDisposable
     private static DeletionRecord ReadRecord(SqliteDataReader r) => new()
     {
         Id            = r.GetString(r.GetOrdinal("id")),
+        LocalIdentity = r["local_identity"] as string,
         SyncPairId    = r.GetString(r.GetOrdinal("sync_pair_id")),
         RelativePath  = r.GetString(r.GetOrdinal("relative_path")),
         Side          = (SyncSide)r.GetInt32(r.GetOrdinal("side")),

@@ -348,8 +348,12 @@ public sealed class SyncEngineTests : IAsyncLifetime
         await (Task)handler.Invoke(_engine, [doc, relative, _pair, CancellationToken.None])!;
         File.ReadAllText(path).Should().Be(modified ? "own" : "new");
         if (!modified)
-            File.ReadAllText(Directory.GetFiles(_config.LocalTrashPath, relative, SearchOption.AllDirectories).Single())
-                .Should().Be("old");
+        {
+            var archived = Directory.GetFiles(_config.LocalTrashPath, relative, SearchOption.AllDirectories).Single();
+            File.ReadAllText(archived).Should().Be("old");
+            File.GetAttributes(archived).HasFlag(FileAttributes.ReadOnly).Should().BeFalse();
+            File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly).Should().Be(_pair.ExportReadOnly);
+        }
     }
 
     [Fact]
