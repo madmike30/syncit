@@ -37,7 +37,7 @@ public sealed class AtomicFileWriter
     /// <exception cref="InvalidDataException">MD5 mismatch after download.</exception>
     public Task<string?> WriteAsync(
         Stream sourceStream, string targetPath, string? expectedMd5, DateTime? setModifiedTime,
-        CancellationToken ct = default, bool overwrite = true, Func<Task>? beforeCreate = null) =>
+        CancellationToken ct = default, bool overwrite = true, Func<string, Task>? beforeCreate = null) =>
         WriteFromCallbackAsync(output => sourceStream.CopyToAsync(output, 81920, ct),
             targetPath, expectedMd5, setModifiedTime, ct, overwrite, beforeCreate);
 
@@ -51,7 +51,7 @@ public sealed class AtomicFileWriter
         string      targetPath,
         string?     expectedMd5,
         DateTime?   setModifiedTime,
-        CancellationToken ct = default, bool overwrite = true, Func<Task>? beforeCreate = null)
+        CancellationToken ct = default, bool overwrite = true, Func<string, Task>? beforeCreate = null)
     {
         if (beforeCreate != null && overwrite) throw new ArgumentException("Guarded writes must be create-only.");
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
@@ -92,7 +92,7 @@ public sealed class AtomicFileWriter
 
             var identity = VerifiedFileMove.ReadIdentity(tempPath);
             ct.ThrowIfCancellationRequested();
-            if (beforeCreate != null) await beforeCreate();
+            if (beforeCreate != null) await beforeCreate(tempPath);
             File.Move(tempPath, targetPath, overwrite);
 
             _recentWrites[targetPath] = DateTimeOffset.UtcNow.Add(CooldownWindow);

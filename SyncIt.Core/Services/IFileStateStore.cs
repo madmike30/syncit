@@ -2,6 +2,8 @@ using SyncIt.Core.Models;
 
 namespace SyncIt.Core.Services;
 
+public sealed record PendingPublication(FileRecord Remote, FileRecord Local);
+
 public sealed record DeferredDownload(string DriveId, string Path, string? CopyPath = null,
     bool NewDestination = false, string? ConflictHash = null);
 
@@ -24,6 +26,9 @@ public interface IFileStateStore : IDisposable
     /// <summary>Upsert a file record into the baseline.</summary>
     Task UpsertRecordAsync(FileRecord record);
 
+    Task StagePublicationAsync(PendingPublication item, CancellationToken ct);
+    Task<IReadOnlyList<PendingPublication>> PendingPublicationsAsync(string pairId, CancellationToken ct);
+    Task DiscardPublicationAsync(string pairId, string path, string identity);
     /// <summary>Commit both transfer baselines and clear the corresponding retry atomically.</summary>
     Task SaveTransferAsync(FileRecord remote, FileRecord local);
 

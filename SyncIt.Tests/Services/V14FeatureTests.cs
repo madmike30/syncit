@@ -433,6 +433,31 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task InterruptedPublication_RecoversBeforePollingAndProtectsAgainstStaleWatcherEvents()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var path = Path.Combine(root.Path, "test.txt");
+        File.WriteAllText(path, "published");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        var remote = new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote, RelativePath = "test.txt",
+            DriveFileId = "id", DriveRevisionId = "r2", ContentHash = await HashHelper.ComputeMd5Async(path) };
+        var local = new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local, RelativePath = "test.txt",
+            LocalIdentity = VerifiedFileMove.ReadIdentity(path), ContentHash = remote.ContentHash };
+        await h.Store.StagePublicationAsync(new(remote, local), default);
+        var ev = new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Modified, RelativePath = "test.txt" };
+        await Invoke(h.Engine, "HandleLocalChangeAsync", ev, h.Pair, CancellationToken.None);
+        await h.Engine.TriggerSyncAsync(default);
+        (await h.Store.PendingPublicationsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "test.txt"))!.DriveRevisionId.Should().Be("r2");
+        await h.Store.DeferDownloadAsync(h.Pair.Id, new("id", "test.txt"), default);
+        await Invoke(h.Engine, "HandleLocalChangeAsync", ev, h.Pair, CancellationToken.None);
+        h.Drive.Invocations.Should().NotContain(i => i.Method.Name == "UpdateFileAsync" || i.Method.Name == "UploadFileAsync");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle();
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
     public async Task FailedLocalWrite_RollsBackRevisionAndKeepsRetry()
     {
         using var root = new TempDirectory();
@@ -644,7 +669,7 @@ public sealed class V14FeatureTests
             await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Modified,
                 RelativePath = "new.txt" }, h.Pair, CancellationToken.None);
             await Invoke(h.Engine, "HandleBothExistAsync", "new.txt", target, file, h.Pair, CancellationToken.None);
-            await Invoke(h.Engine, "UploadLocalFileAsync", source, "old.txt", h.Pair, CancellationToken.None, "id");
+            await Invoke(h.Engine, "UploadLocalFileAsync", source, "old.txt", h.Pair, CancellationToken.None, "id", false);
             (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
             File.ReadAllText(target).Should().Be("new draft");
             File.ReadAllText(source).Should().Be("original");

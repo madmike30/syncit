@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
@@ -93,6 +94,10 @@ public sealed class FileStateStore : IFileStateStore
             """, ct);
 
         await ExecuteNonQueryAsync(conn, """
+            CREATE TABLE IF NOT EXISTS pending_publications (
+                pair TEXT NOT NULL, path TEXT NOT NULL, identity TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY (pair, path)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS deferred_downloads (
                 pair TEXT NOT NULL, drive_id TEXT NOT NULL, path TEXT NOT NULL, copy_path TEXT,
                 new_destination INTEGER NOT NULL DEFAULT 0, conflict_hash TEXT,
@@ -134,6 +139,42 @@ public sealed class FileStateStore : IFileStateStore
         await WriteRecordAsync(conn, null, record);
     }
 
+    public async Task StagePublicationAsync(PendingPublication item, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO pending_publications(pair,path,identity,payload) VALUES(@p,@path,@identity,@data)";
+        cmd.Parameters.AddWithValue("@p", item.Local.SyncPairId);
+        cmd.Parameters.AddWithValue("@path", item.Local.RelativePath);
+        cmd.Parameters.AddWithValue("@identity", item.Local.LocalIdentity!);
+        cmd.Parameters.AddWithValue("@data", JsonSerializer.Serialize(item));
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<PendingPublication>> PendingPublicationsAsync(string pairId, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT payload FROM pending_publications WHERE pair=@p";
+        cmd.Parameters.AddWithValue("@p", pairId);
+        var pending = new List<PendingPublication>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            pending.Add(JsonSerializer.Deserialize<PendingPublication>(reader.GetString(0))!);
+        return pending;
+    }
+
+    public async Task DiscardPublicationAsync(string pairId, string path, string identity)
+    {
+        await using var conn = await OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM pending_publications WHERE pair=@p AND path=@path AND identity=@identity";
+        cmd.Parameters.AddWithValue("@p", pairId);
+        cmd.Parameters.AddWithValue("@path", path);
+        cmd.Parameters.AddWithValue("@identity", identity);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
     public async Task SaveTransferAsync(FileRecord remote, FileRecord local)
     {
         if (remote.Side != SyncSide.Remote || local.Side != SyncSide.Local ||
@@ -147,7 +188,12 @@ public sealed class FileStateStore : IFileStateStore
         {
             await using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
-            cmd.CommandText = "DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@driveId";
+            cmd.CommandText = """
+                DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@driveId;
+                DELETE FROM pending_publications WHERE pair=@pair AND path=@path AND identity=@identity;
+                """;
+            cmd.Parameters.AddWithValue("@path", local.RelativePath);
+            cmd.Parameters.AddWithValue("@identity", (object?)local.LocalIdentity ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@pair", remote.SyncPairId);
             cmd.Parameters.AddWithValue("@driveId", remote.DriveFileId);
             await cmd.ExecuteNonQueryAsync();
@@ -270,7 +316,7 @@ public sealed class FileStateStore : IFileStateStore
     {
         await using var conn = await OpenAsync();
         await using var cmd  = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM file_records WHERE sync_pair_id=@p; DELETE FROM pair_state WHERE sync_pair_id=@p; DELETE FROM deferred_downloads WHERE pair=@p;";
+        cmd.CommandText = "DELETE FROM file_records WHERE sync_pair_id=@p; DELETE FROM pair_state WHERE sync_pair_id=@p; DELETE FROM deferred_downloads WHERE pair=@p; DELETE FROM pending_publications WHERE pair=@p;";
         cmd.Parameters.AddWithValue("@p", syncPairId);
         await cmd.ExecuteNonQueryAsync();
     }

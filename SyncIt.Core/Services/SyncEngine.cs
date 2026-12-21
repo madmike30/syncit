@@ -123,6 +123,7 @@ public sealed partial class SyncEngine : ISyncEngine
     private int _filesUploaded, _filesDownloaded, _conflictsResolved, _errors;
 
     // Semaphore: max 3 concurrent transfers
+    private readonly SemaphoreSlim _publicationLock = new(1, 1);
     private readonly SemaphoreSlim _transferSlim = new(3, 3);
 
     /// <summary>Per-file transfer progress tracker — subscribe for IPC push.</summary>
@@ -218,6 +219,7 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
 
+        await RecoverPublicationsAsync(pair, ct);
         // Step 4: Watch only after access validation succeeds.
         SetupFileSystemWatcher(pair);
 
@@ -628,6 +630,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
         try
         {
+            await RecoverPublicationsAsync(pair, ct);
             var pageToken = await _stateStore.GetPageTokenAsync(pair.Id);
             if (pageToken is null) return true; // not initialized yet
 
@@ -1577,10 +1580,14 @@ public sealed partial class SyncEngine : ISyncEngine
 
     // The local draft and incoming Drive item have no common history. A watcher
     // event or rescan must not turn a name match into permission to update either.
-    private async Task<bool> IsBlockedMoveAsync(SyncPair pair, string path, string? driveId, CancellationToken ct)
+    private async Task<bool> IsBlockedMoveAsync(SyncPair pair, string path, string? driveId, CancellationToken ct,
+        bool resolvingCopy = false)
     {
+        var publishing = await _stateStore.PendingPublicationsAsync(pair.Id, ct);
+        if (publishing?.Any(p => PathKey.Comparer.Equals(p.Local.RelativePath, path) ||
+            (driveId != null && p.Remote.DriveFileId == driveId)) == true) return true;
         var pending = await _stateStore.DeferredDownloadsAsync(pair.Id, ct);
-        var held = pending?.Any(item => item.NewDestination &&
+        var held = pending?.Any(item => !(resolvingCopy && item.CopyPath != null && item.DriveId == driveId) &&
             (item.DriveId == driveId || PathKey.Comparer.Equals(item.Path, path))) == true;
         if (!held)
         {
@@ -1592,16 +1599,16 @@ public sealed partial class SyncEngine : ISyncEngine
                 PathKey.Comparer.Equals(known.RelativePath, path)) return false;
             await _stateStore.DeferDownloadAsync(pair.Id, new(driveId, path, NewDestination: true), ct);
         }
-        await ReportCollisionAsync(pair, path, "Upload paused. Move the conflicting local file aside to finish the Drive download.");
+        await ReportCollisionAsync(pair, path, "Upload paused while a Drive download needs review. Compare both copies before retrying.");
         return true;
     }
 
     private async Task UploadLocalFileAsync(string absolutePath, string relativePath, SyncPair pair, CancellationToken ct,
-        string? existingDriveFileId = null)
+        string? existingDriveFileId = null, bool resolvingCopy = false)
     {
         if (!IOFile.Exists(absolutePath)) return;
 
-        if (await IsBlockedMoveAsync(pair, relativePath, existingDriveFileId, ct)) return;
+        if (await IsBlockedMoveAsync(pair, relativePath, existingDriveFileId, ct, resolvingCopy)) return;
         var fileName   = Path.GetFileName(relativePath);
         var parentRel  = Path.GetDirectoryName(relativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
         var parentId   = parentRel.Length > 0
@@ -1797,6 +1804,32 @@ public sealed partial class SyncEngine : ISyncEngine
                 "Download skipped because the local path exists. Review both copies and rename the Drive item to a unique name to retry.");
     }
 
+    // NTFS and SQLite cannot share a transaction. The staged file retains its
+    // identity across File.Move. Only finish a commit for that exact publication.
+    private async Task RecoverPublicationsAsync(SyncPair pair, CancellationToken ct)
+    {
+        await _publicationLock.WaitAsync(ct);
+        try
+        {
+            foreach (var item in await _stateStore.PendingPublicationsAsync(pair.Id, ct) ?? [])
+            {
+                var local = item.Local;
+                if (!_globFilter.IsIncluded(local.RelativePath, pair)) continue;
+                var path = PathHelper.ToAbsolute(pair.LocalPath, local.RelativePath);
+                if (local.LocalIdentity != null && VerifiedFileMove.ReadIdentity(path) == local.LocalIdentity)
+                {
+                    if (string.Equals(local.ContentHash, await HashHelper.ComputeMd5Async(path, ct), StringComparison.OrdinalIgnoreCase))
+                        await _stateStore.SaveTransferAsync(item.Remote, local);
+                    else
+                        await ReportCollisionAsync(pair, local.RelativePath, "Interrupted download was edited. Review the local and Drive copies.");
+                }
+                else if (local.LocalIdentity != null)
+                    await _stateStore.DiscardPublicationAsync(pair.Id, local.RelativePath, local.LocalIdentity);
+            }
+        }
+        finally { _publicationLock.Release(); }
+    }
+
     private async Task<bool> DownloadRemoteFileAsync(
         Google.Apis.Drive.v3.Data.File file,
         string relativePath,
@@ -1854,6 +1887,8 @@ public sealed partial class SyncEngine : ISyncEngine
         }
 
         FileRecord? previous = null;
+        string? stagedIdentity = null;
+        bool published = false, locked = false;
         await _transferSlim.WaitAsync(ct);
         try
         {
@@ -1919,7 +1954,25 @@ public sealed partial class SyncEngine : ISyncEngine
                     };
             }
 
-            Func<Task>? beforeCreate = previous is null ? null : PreservePreviousAsync;
+            async Task StageAsync(string temporary)
+            {
+                if (conflictCopy) return;
+                var info = new FileInfo(temporary);
+                var staged = new FileRecord
+                {
+                    SyncPairId = pair.Id, RelativePath = relativePath, Side = SyncSide.Local,
+                    ContentHash = expectedMd5 ?? await HashHelper.ComputeMd5Async(temporary, ct),
+                    LocalIdentity = VerifiedFileMove.ReadIdentity(temporary),
+                    ModifiedUtc = info.LastWriteTimeUtc, SizeBytes = info.Length,
+                    DriveFileId = isExport ? file.Id : null
+                };
+                if (staged.LocalIdentity is null) throw new IOException("Cannot identify the staged download.");
+                await _publicationLock.WaitAsync(ct);
+                locked = true;
+                await _stateStore.StagePublicationAsync(new(BuildRemoteRecord(pair.Id, relativePath, file), staged), ct);
+                stagedIdentity = staged.LocalIdentity;
+                if (previous != null) await PreservePreviousAsync();
+            }
             var modified = file.ModifiedTimeDateTimeOffset?.UtcDateTime;
             if (isExport)
             {
@@ -1929,14 +1982,16 @@ public sealed partial class SyncEngine : ISyncEngine
                 expectedMd5 = HashHelper.ComputeMd5(ms);
                 ms.Position = 0;
                 writtenIdentity = await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, modified,
-                    ct, overwrite: false, beforeCreate: beforeCreate);
+                    ct, overwrite: false, beforeCreate: StageAsync);
+                published = true;
                 if (pair.ExportReadOnly) ExportedFiles.MarkReadOnly(outputPath);
             }
             else
             {
                 writtenIdentity = await _atomicWriter.WriteFromCallbackAsync(
                     stream => _driveService.DownloadFileAsync(file.Id, stream, progress, ct),
-                    outputPath, expectedMd5, modified, ct, overwrite: false, beforeCreate: beforeCreate);
+                    outputPath, expectedMd5, modified, ct, overwrite: false, beforeCreate: StageAsync);
+                published = true;
             }
 
             // A Keep Both copy is independent of the tracked Drive item. Never
@@ -1992,7 +2047,19 @@ public sealed partial class SyncEngine : ISyncEngine
             await SetOverlayAsync(relativePath, OverlaySyncState.Error);
             throw;
         }
-        finally { _transferSlim.Release(); }
+        finally
+        {
+            try
+            {
+                if (!published && stagedIdentity != null)
+                    await _stateStore.DiscardPublicationAsync(pair.Id, relativePath, stagedIdentity);
+            }
+            finally
+            {
+                if (locked) _publicationLock.Release();
+                _transferSlim.Release();
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2197,7 +2264,7 @@ public sealed partial class SyncEngine : ISyncEngine
                     await ReportCollisionAsync(pair, relativePath, "A conflict copy changed. Drive was not updated. Review both files manually.");
                     return;
                 }
-                await UploadLocalFileAsync(localAbsPath, relativePath, pair, ct, driveId);
+                await UploadLocalFileAsync(localAbsPath, relativePath, pair, ct, driveId, resolvingCopy: true);
                 break;
 
             case ConflictOutcome.NoConflict:
@@ -2384,6 +2451,7 @@ public sealed partial class SyncEngine : ISyncEngine
         }
 
         StopFileSystemWatcher();
+        _publicationLock.Dispose();
         _transferSlim.Dispose();
         if (_changeQueue is IDisposable d) d.Dispose();
     }
