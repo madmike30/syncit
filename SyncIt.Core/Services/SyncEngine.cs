@@ -190,33 +190,36 @@ public sealed partial class SyncEngine : ISyncEngine
             SetState(SyncState.SafetyHalt, check.ErrorMessage);
             if (check.EmptyRoot)
                 await ReconcileLocalChangesAsync(pair, ct, reviewOnly: true);
+            else
+                await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
             _logger.LogError("Startup check failed for pair {Id}: {Msg}", pair.Id, check.ErrorMessage);
             return;
         }
 
-        // Step 2: Initialize Drive page token (for remote change polling)
-        await EnsurePageTokenAsync(pair, ct);
-
-        // Step 3: Set up FileSystemWatcher
-        SetupFileSystemWatcher(pair);
-
-        // Step 4: Validate remote folder access before sync
+        // Steps 2-3: Initialize polling and validate access. Local reviews remain available offline.
         try
         {
+            await EnsurePageTokenAsync(pair, ct);
             var testFile = await _driveService.GetFileAsync(pair.RemoteFolderId, ct);
             if (testFile is null)
             {
+                await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
                 SetState(SyncState.Error, $"Drive folder not accessible (ID: {pair.RemoteFolderId}). Check account and folder config.");
                 _logger.LogError("Remote folder {FolderId} not accessible for pair {Id}. Possibly wrong account or deleted folder.", pair.RemoteFolderId, pair.Id);
                 return;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
             SetState(SyncState.Error, $"Cannot access Drive folder: {ex.Message}");
             _logger.LogError(ex, "Failed to access remote folder {FolderId} for pair {Id}", pair.RemoteFolderId, pair.Id);
             return;
         }
+
+        // Step 4: Watch only after access validation succeeds.
+        SetupFileSystemWatcher(pair);
 
         // Step 5: Initial sync if no baseline exists, otherwise reconcile
         var baselineCount = await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Local);

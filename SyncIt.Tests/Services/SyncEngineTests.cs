@@ -86,6 +86,22 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockStateStore.VerifyNoOtherCalls();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnavailableDrive_ReloadsLocalReviews(bool tokenFailure)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        if (tokenFailure)
+            _mockDrive.Setup(d => d.GetStartPageTokenAsync(It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
+        else
+            _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("cursor");
+        await _engine.StartAsync(_pair, CancellationToken.None);
+        _mockDeletionCoordinator.Verify(d => d.RenotifyFrozenAsync(_pair.Id, It.IsAny<CancellationToken>()), Times.Once);
+        _engine.GetStatus().State.Should().Be(SyncState.Error);
+    }
+
     [Fact]
     public async Task FolderMovedFromExclusion_QueuesNestedFilesAndEmptyFolders()
     {

@@ -58,6 +58,10 @@ public sealed class DeletionJournal : IDisposable
                 grace_cycles   INTEGER NOT NULL DEFAULT 0
             ) STRICT;
 
+            CREATE TABLE IF NOT EXISTS deletion_approvals (
+                id TEXT PRIMARY KEY REFERENCES deletion_records(id) ON DELETE CASCADE
+            ) STRICT;
+
             CREATE TABLE IF NOT EXISTS deletion_failures (
                 id TEXT PRIMARY KEY, attempts INTEGER NOT NULL
             ) STRICT;
@@ -98,12 +102,21 @@ public sealed class DeletionJournal : IDisposable
         cmd.Parameters.AddWithValue("@pair", pairId);
         cmd.Parameters.AddWithValue("@next", (int)(approve ? DeletionStatus.Pending : DeletionStatus.Cancelled));
         cmd.Parameters.AddWithValue("@frozen", (int)DeletionStatus.Frozen);
+        await using var remember = conn.CreateCommand();
+        remember.Transaction = tx;
+        remember.CommandText = "INSERT INTO deletion_approvals(id) VALUES (@id)";
+        var approvedId = remember.Parameters.Add("@id", SqliteType.Text);
         var key = cmd.Parameters.Add("@id", SqliteType.Text);
         foreach (var id in ids)
         {
             key.Value = id;
             if (await cmd.ExecuteNonQueryAsync(ct) != 1)
                 throw new InvalidOperationException("The review changed. Refresh before deciding.");
+            if (approve)
+            {
+                approvedId.Value = id;
+                await remember.ExecuteNonQueryAsync(ct);
+            }
         }
         tx.Commit();
     }
@@ -177,7 +190,7 @@ public sealed class DeletionJournal : IDisposable
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>Freeze ALL pending deletions for a pair (used when freeze threshold is exceeded).</summary>
+    /// <summary>Freeze unreviewed pending deletions for a pair (used when freeze threshold is exceeded).</summary>
     public async Task<int> FreezeAllPendingAsync(string syncPairId, CancellationToken ct = default)
     {
         await using var conn = await OpenAsync(ct);
@@ -185,7 +198,8 @@ public sealed class DeletionJournal : IDisposable
         cmd.CommandText = """
             UPDATE deletion_records
             SET status=@frozen
-            WHERE sync_pair_id=@p AND status=@pending;
+            WHERE sync_pair_id=@p AND status=@pending
+              AND id NOT IN (SELECT id FROM deletion_approvals);
             """;
         cmd.Parameters.AddWithValue("@p",       syncPairId);
         cmd.Parameters.AddWithValue("@pending", (int)DeletionStatus.Pending);

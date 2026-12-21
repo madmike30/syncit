@@ -150,6 +150,19 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task StartupRescan_PreservesExplicitApprovalForSameRecord()
+    {
+        await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
+        item.TriggerReason = "MissingAtStartup";
+        await _coordinator.SubmitAsync(_pair, [item]);
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
+        (await _coordinator.SubmitAsync(_pair, [item with { Id = Guid.NewGuid().ToString() }])).Should().BeFalse();
+        (await _journal.CountActivePendingAsync(_pair.Id)).Should().Be(1);
+        _coordinator.FrozenCount.Should().Be(0);
+    }
+
+    [Fact]
     public async Task OfflineBatch_FreezesEvenOne_AndDoesNotDuplicateAfterRestart()
     {
         await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));

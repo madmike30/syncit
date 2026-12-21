@@ -39,7 +39,7 @@ The sync root is always Google Drive root (`"root"` alias). Users select which D
 
 ### Deletion safety pipeline (3 layers)
 1. **Baseline validation** — only delete files with known sync history
-2. **Threshold freeze** — freeze on the configured count limit, at least three items affecting 20% of the baseline, offline missing paths or local folder deletes. Only reviewed IDs can be approved
+2. **Threshold freeze** — freeze above the configured count limit, at least three items affecting 20% of the baseline, offline missing paths or local folder deletes. Only reviewed IDs can be approved
 3. **Grace period** — deletions wait 2 poll cycles (~60s) before executing; soft-delete to Drive Trash / local `.syncit-trash`
 
 ### Echo detection

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Keep prior reviews accessible offline and remember explicit approval by journal ID across startup scans.
 - Include children when moving folders out of exclusions and retry deferred comparisons before processing live changes.
 - Package the candidate installer and identical executable for one day after branch CI. Check desktop sign-in configuration without starting the app.
 - Preserve excluded Drive sources on local rename and journal a page of Drive removals together.

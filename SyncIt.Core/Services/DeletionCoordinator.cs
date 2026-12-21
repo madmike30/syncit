@@ -82,14 +82,14 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         if (validation.ShouldFreeze || FrozenCount > 0 ||
             validation.ApprovedDeletions.Any(d => d.TriggerReason is "MissingAtStartup" or "FolderDeletedLocally" or "RemovedFromDriveView"))
         {
-            // Retroactively freeze ALL existing Pending deletions for this pair
+            // Freeze pending deletions without an explicit decision for this pair
             var retroFrozen = await _journal.FreezeAllPendingAsync(pair.Id, ct);
             if (retroFrozen > 0)
                 _logger.LogWarning("Retroactively froze {Count} existing pending deletions for pair {PairId}.", retroFrozen, pair.Id);
 
             await _journal.RecordBatchAsync(validation.ApprovedDeletions.Select(del =>
                 del with { Status = DeletionStatus.Frozen }), ct);
-            _frozenCount = await _journal.CountPendingAsync(pair.Id, ct);
+            _frozenCount = await _journal.CountPendingAsync(pair.Id, ct) - await _journal.CountActivePendingAsync(pair.Id, ct);
             _logger.LogWarning("Deletion freeze for pair {PairId}: {Count} new files frozen.", pair.Id, validation.ApprovedDeletions.Count);
             return true;
         }
