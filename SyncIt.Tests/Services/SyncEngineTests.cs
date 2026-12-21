@@ -118,6 +118,35 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task MissingTrackedFolder_IsHeldAndCanBeRestoredEmpty()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        var local = TestHelpers.CreateFileRecord(relativePath: "empty");
+        var remote = TestHelpers.CreateFileRecord(relativePath: "empty", side: SyncSide.Remote);
+        remote.DriveFileId = "folder";
+        remote.MimeType = "application/vnd.google-apps.folder";
+        var folder = new Google.Apis.Drive.v3.Data.File { Id = "folder", Name = "empty", MimeType = remote.MimeType };
+        _mockDrive.Setup(d => d.GetFileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(folder);
+        _mockDrive.Setup(d => d.GetRelativePathAsync("folder", _pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync("empty");
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("cursor");
+        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, SyncSide.Local)).ReturnsAsync(1);
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Local, It.IsAny<CancellationToken>())).Returns(StreamRecords(local));
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, "empty")).ReturnsAsync(remote);
+        _mockGlobFilter.Setup(f => f.IsIncluded("empty", _pair)).Returns(true);
+        DeletionRecord? review = null;
+        _mockDeletionCoordinator.Setup(d => d.SubmitAsync(_pair, It.IsAny<IReadOnlyList<DeletionRecord>>(), It.IsAny<CancellationToken>()))
+            .Callback<SyncPair, IReadOnlyList<DeletionRecord>, CancellationToken>((_, rows, _) => review = rows.Single()).ReturnsAsync(true);
+        _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(1);
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await _engine.StartAsync(_pair, ct.Token);
+        review!.TriggerReason.Should().Be("MissingAtStartup");
+        await _engine.RestoreMissingAsync(review, ct.Token);
+        Directory.Exists(Path.Combine(root.Path, "empty")).Should().BeTrue();
+        await ct.CancelAsync();
+    }
+
+    [Fact]
     public async Task RestoreGoogleDocument_UsesLocalExportExtension()
     {
         using var root = new TempDirectory();

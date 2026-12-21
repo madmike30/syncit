@@ -216,8 +216,10 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         (await _journal.CountPendingAsync(_pair.Id)).Should().Be(2);
     }
 
-    [Fact]
-    public async Task StartupApproval_CannotTrashDriveFolderEvenWithMatchingBaseline()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StartupApproval_CanOnlyTrashAnEmptyTrackedFolder(bool hasChild)
     {
         _pair.LocalPath = Path.GetTempPath();
         var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: Guid.NewGuid().ToString(), graceCycles: 0);
@@ -232,8 +234,14 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
                 ModifiedTimeDateTimeOffset = item.ModifiedUtc });
         _mockDrive.Setup(d => d.GetRelativePathAsync("folder", _pair.RemoteFolderId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(item.RelativePath);
+        static async IAsyncEnumerable<Google.Apis.Drive.v3.Data.File> Contents(bool hasChild)
+        {
+            await Task.Yield();
+            if (hasChild) yield return new Google.Apis.Drive.v3.Data.File { Id = "untracked" };
+        }
+        _mockDrive.Setup(d => d.ListFilesAsync("folder", It.IsAny<CancellationToken>())).Returns(Contents(hasChild));
         await _coordinator.ExecuteApprovedAsync(_pair);
-        _mockDrive.Verify(d => d.TrashFileAsync("folder", It.IsAny<CancellationToken>()), Times.Never);
+        _mockDrive.Verify(d => d.TrashFileAsync("folder", It.IsAny<CancellationToken>()), hasChild ? Times.Never() : Times.Once());
         (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
     }
 

@@ -310,7 +310,9 @@ public sealed partial class SyncEngine : ISyncEngine
         if (IOFile.Exists(path) || Directory.Exists(path) || !Directory.Exists(_pair.LocalPath))
             throw new InvalidOperationException("The local location changed. Restore stopped.");
         await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true);
-        if (!IOFile.Exists(path)) throw new IOException("Restore could not be verified.");
+        var restored = file.MimeType == "application/vnd.google-apps.folder"
+            ? Directory.Exists(path) : IOFile.Exists(path);
+        if (!restored) throw new IOException("Restore could not be verified.");
         // Finish each successful file before attempting the next or observing shutdown.
         await _deletionCoordinator.ResolveAsync(_pair.Id, [item.Id], false, CancellationToken.None);
     }
@@ -833,7 +835,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (SyncModePolicy.PropagatesLocalDeletes(pair))
                 {
                     var remote = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, rec.RelativePath);
-                    if (remote is { IsDeleted: false, DriveFileId: not null } && remote.MimeType != "application/vnd.google-apps.folder")
+                    if (remote is { IsDeleted: false, DriveFileId: not null })
                         missing.Add(new DeletionRecord
                         {
                             SyncPairId = pair.Id, Side = SyncSide.Remote, RelativePath = rec.RelativePath,

@@ -216,13 +216,13 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
             GoogleDocExportMap.LocalPathFor(remote.MimeType, pair, relative), del.RelativePath)) return false;
         if (remote.MimeType == "application/vnd.google-apps.folder")
         {
-            // A startup path is never authority to trash a container.
-            if (del.TriggerReason != "FolderDeletedLocally") return false;
+            // Check even after explicit approval. Children can arrive while a review is open.
             await foreach (var child in _driveService.ListFilesAsync(del.DriveFileId, ct))
                 return false;
-            return true;
+            if (del.TriggerReason == "FolderDeletedLocally") return true;
+            if (del.TriggerReason != "MissingAtStartup") return false;
         }
-        if (del.TriggerReason == "FolderDeletedLocally") return false;
+        else if (del.TriggerReason == "FolderDeletedLocally") return false;
         // File decisions have to match the reviewed baseline.
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
         return baseline is { IsDeleted: false } && baseline.DriveFileId == del.DriveFileId &&
