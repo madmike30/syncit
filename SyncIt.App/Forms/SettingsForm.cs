@@ -221,7 +221,7 @@ internal sealed class SettingsForm : Form
         Add(paused, ref y, 34);
         Add(new Label { Text = "Sync direction", AutoSize = true }, ref y, 24);
         var mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 420 };
-        mode.Items.AddRange(new object[] { "Two-way (PC ↔ Drive)", "Backup only (PC → Drive, never changes files on this PC)" });
+        mode.Items.AddRange(new object[] { "Two-way (PC ↔ Drive)", "Backup only (PC → Drive, restore to PC on request)" });
         Add(mode, ref y, 34);
         var keepDeleted = new CheckBox { Text = "Backup only: keep deleted files on Drive without a review", AutoSize = true };
         Add(keepDeleted, ref y, 40);
