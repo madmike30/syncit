@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Keep reviewed Drive IDs excluded through later renames and refresh a stale Restore review before writing to a new path.
 - Carry missing-file review across a concurrent Drive rename, including during a download. Restore and Keep use the current Drive path.
 - Retain retries for content-only matches and journal verified Drive removals before advancing an expired cursor.
 - Hold a reused Drive name for review when its ID no longer matches. Remember synced empty folders separately from new local folders.

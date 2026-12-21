@@ -352,6 +352,45 @@ public sealed partial class SyncEngine : ISyncEngine
         }
     }
 
+    // Keep follows the reviewed ID. Only exclude a displayed path when it
+    // still denotes that item. An old name may belong to someone else now.
+    public async Task<List<string>> KeepPathsAsync(IEnumerable<DeletionRecord> items, CancellationToken ct)
+    {
+        var paths = new List<string>();
+        foreach (var item in items)
+        {
+            if (item.SyncPairId != _pair.Id || item.ManualOnly)
+                throw new InvalidOperationException("This decision belongs to a different scope.");
+            if (item.Side == SyncSide.Remote && item.DriveFileId != null)
+            {
+                var file = await _driveService.GetFileAsync(item.DriveFileId, ct);
+                if (file is null || file.Trashed == true || file.Id != item.DriveFileId ||
+                    await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) is not { } path ||
+                    !PathKey.Comparer.Equals(GetRemoteSyncRelativePath(file, path), item.RelativePath)) continue;
+            }
+            paths.Add(item.RelativePath);
+        }
+        return paths;
+    }
+
+    private async Task ValidateReviewNameAsync(DeletionRecord item, DriveFile file, string remotePath, CancellationToken ct)
+    {
+        var currentPath = GetRemoteSyncRelativePath(file, remotePath);
+        if (!PathKey.Comparer.Equals(currentPath, item.RelativePath))
+        {
+            // The watcher may have frozen polling before the Drive rename.
+            // Offer the current name for a fresh decision rather than writing
+            // to a location the user never saw in the review.
+            if (_globFilter.IsIncluded(currentPath, _pair) &&
+                !currentPath.Replace('\\', '/').StartsWith("My Drive/", StringComparison.OrdinalIgnoreCase) &&
+                await HoldMissingTrackedAsync(file, currentPath, _pair, ct) &&
+                await _stateStore.GetRecordAsync(_pair.Id, SyncSide.Remote, currentPath) is { IsDeleted: false } moved &&
+                moved.DriveFileId == item.DriveFileId)
+                await _deletionCoordinator.ResolveAsync(_pair.Id, [item.Id], false, CancellationToken.None);
+            throw new InvalidOperationException("The Drive item moved. Review the current name before proceeding.");
+        }
+    }
+
     public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
     {
         if (item.ManualOnly || item.SyncPairId != _pair.Id || item.Side != SyncSide.Remote || item.DriveFileId is null ||
@@ -359,9 +398,10 @@ public sealed partial class SyncEngine : ISyncEngine
             throw new InvalidOperationException("This item cannot be restored automatically.");
         var file = await _driveService.GetFileAsync(item.DriveFileId, ct);
         if (file is null || file.Trashed == true || file.Id != item.DriveFileId ||
-            await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) is not { } remotePath ||
-            !PathKey.Comparer.Equals(GetRemoteSyncRelativePath(file, remotePath), item.RelativePath))
+            _pair.KeepsDriveItem(file.Id) ||
+            await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) is not { } remotePath)
             throw new InvalidOperationException("The Drive item has changed. Review it again.");
+        await ValidateReviewNameAsync(item, file, remotePath, ct);
         var path = PathHelper.ToAbsolute(_pair.LocalPath, item.RelativePath);
         var folder = file.MimeType == "application/vnd.google-apps.folder";
         if (IOFile.Exists(path) || (!folder && Directory.Exists(path)) || !Directory.Exists(_pair.LocalPath))
@@ -406,6 +446,7 @@ public sealed partial class SyncEngine : ISyncEngine
     {
         if (saved.Id != PairId) throw new InvalidOperationException("Different sync pair.");
         _pair.CloudOnlyPaths = saved.CloudOnlyPaths;
+        _pair.CloudOnlyDriveIds = saved.CloudOnlyDriveIds;
     }
 
     public bool RecoveryOnly { get; private set; }
@@ -739,6 +780,7 @@ public sealed partial class SyncEngine : ISyncEngine
                     _metrics.EndCycle();
                     return false;
                 }
+                if (pair.KeepsDriveItem(change.FileId)) continue;
                 // Handle deletions: file trashed on Drive, permanently deleted, or removed from our view
                 if (change.File is null || change.File.Trashed == true || change.Removed == true)
                 {
@@ -869,7 +911,7 @@ public sealed partial class SyncEngine : ISyncEngine
         var candidates = new List<FileRecord>();
         await foreach (var record in _stateStore.StreamRecordsAsync(pair.Id, SyncSide.Remote, ct))
         {
-            if (record.IsDeleted || record.DriveFileId is not { } id || listedIds.Contains(id) ||
+            if (record.IsDeleted || record.DriveFileId is not { } id || pair.KeepsDriveItem(id) || listedIds.Contains(id) ||
                 record.MimeType == "application/vnd.google-apps.folder" || ExportedFiles.IsExportOf(record) ||
                 !_globFilter.IsIncluded(record.RelativePath, pair) ||
                 !IOFile.Exists(PathHelper.ToAbsolute(pair.LocalPath, record.RelativePath))) continue;
@@ -1084,7 +1126,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (SyncModePolicy.PropagatesLocalDeletes(pair))
                 {
                     var remote = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, rec.RelativePath);
-                    if (remote is { IsDeleted: false, DriveFileId: not null } &&
+                    if (remote is { IsDeleted: false, DriveFileId: not null } && !pair.KeepsDriveItem(remote.DriveFileId) &&
                         remote.MimeType != "application/vnd.google-apps.folder")
                         missing.Add(new DeletionRecord
                         {
@@ -1481,7 +1523,7 @@ public sealed partial class SyncEngine : ISyncEngine
         var missing = new List<DeletionRecord>();
         void Add(FileRecord remote)
         {
-            if (remote.IsDeleted || remote.DriveFileId is null || remote.MimeType == "application/vnd.google-apps.folder" ||
+            if (remote.IsDeleted || remote.DriveFileId is null || pair.KeepsDriveItem(remote.DriveFileId) || remote.MimeType == "application/vnd.google-apps.folder" ||
                 !_globFilter.IsIncluded(remote.RelativePath, pair) ||
                 Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, remote.RelativePath))) return;
             missing.Add(new DeletionRecord
@@ -1566,7 +1608,7 @@ public sealed partial class SyncEngine : ISyncEngine
         SyncPair pair,
         CancellationToken ct)
     {
-        if (!SyncModePolicy.AllowsDownload(pair)) return; // backup only: Drive changes never touch the PC
+        if (!SyncModePolicy.AllowsDownload(pair) || pair.KeepsDriveItem(file.Id)) return;
         var localAbsPath = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
 
         if (await HoldMissingTrackedAsync(file, relativePath, pair, ct)) return;
@@ -1812,6 +1854,7 @@ public sealed partial class SyncEngine : ISyncEngine
     private async Task<bool> IsBlockedMoveAsync(SyncPair pair, string path, string? driveId, CancellationToken ct,
         bool resolvingCopy = false)
     {
+        if (pair.KeepsDriveItem(driveId)) return true;
         var publishing = await _stateStore.PendingPublicationsAsync(pair.Id, ct);
         if (publishing?.Any(p => PathKey.Comparer.Equals(p.Local.RelativePath, path) ||
             (driveId != null && p.Remote.DriveFileId == driveId)) == true) return true;
@@ -1937,6 +1980,11 @@ public sealed partial class SyncEngine : ISyncEngine
         foreach (var item in pending)
         {
             if (_deletionCoordinator.FrozenCount > 0) return;
+            if (pair.KeepsDriveItem(item.DriveId))
+            {
+                await _stateStore.ForgetDownloadAsync(pair.Id, item.DriveId, ct);
+                continue;
+            }
             if (changed.Contains(item.DriveId)) continue;
             if ((await _stateStore.PendingPublicationsAsync(pair.Id, ct))?.Any(x => x.Remote.DriveFileId == item.DriveId) == true)
                 continue;
@@ -2120,7 +2168,7 @@ public sealed partial class SyncEngine : ISyncEngine
         CancellationToken ct, bool restore = false, FileRecord? conflictLocal = null, bool conflictCopy = false,
         bool explicitRestore = false)
     {
-        if (!explicitRestore && !SyncModePolicy.AllowsDownload(pair))
+        if (pair.KeepsDriveItem(file.Id) || (!explicitRestore && !SyncModePolicy.AllowsDownload(pair)))
         {
             _logger.LogDebug("Backup mode: not downloading '{Path}'.", relativePath);
             return false;

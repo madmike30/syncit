@@ -44,7 +44,7 @@ public sealed partial class SyncEngine
                 await foreach (var (file, rel) in _driveService.ListFilesWithPathsAsync(match.DriveId, match.RelativePath, ct))
                 {
                     var syncRel = GetRemoteSyncRelativePath(file, rel);
-                    if (_globFilter.IsIncluded(syncRel, pair))
+                    if (!pair.KeepsDriveItem(file.Id) && _globFilter.IsIncluded(syncRel, pair))
                         AddRemote(remoteFiles, syncRel, file, duplicates);
                 }
             }
@@ -55,7 +55,7 @@ public sealed partial class SyncEngine
             await foreach (var (file, rel) in _driveService.ListFilesWithPathsAsync(pair.RemoteFolderId, "", ct))
             {
                 var syncRel = GetRemoteSyncRelativePath(file, rel);
-                if (_globFilter.IsIncluded(syncRel, pair))
+                if (!pair.KeepsDriveItem(file.Id) && _globFilter.IsIncluded(syncRel, pair))
                     AddRemote(remoteFiles, syncRel, file, duplicates);
             }
         }

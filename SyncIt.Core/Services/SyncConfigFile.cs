@@ -46,7 +46,7 @@ public sealed class SyncConfigFile(string path)
         saved.RemoteFolderId == pair.RemoteFolderId &&
         string.Equals(saved.LocalPath, pair.LocalPath, StringComparison.OrdinalIgnoreCase);
 
-    public void Keep(SyncConfig current, SyncPair pair, IEnumerable<string> paths, CancellationToken ct)
+    public void Keep(SyncConfig current, SyncPair pair, IEnumerable<string> paths, CancellationToken ct, IEnumerable<string?>? driveIds = null)
     {
         lock (_gate)
         {
@@ -58,7 +58,10 @@ public sealed class SyncConfigFile(string path)
 
             saved.CloudOnlyPaths = saved.CloudOnlyPaths.Concat(paths.Select(x => x.Replace('\\', '/')))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            saved.CloudOnlyDriveIds = saved.CloudOnlyDriveIds.Concat((driveIds ?? []).OfType<string>())
+                .Where(id => !string.IsNullOrEmpty(id)).Distinct(StringComparer.Ordinal).ToArray();
             var snapshot = Publish(latest, ct);
+            pair.CloudOnlyDriveIds = saved.CloudOnlyDriveIds;
             pair.CloudOnlyPaths = saved.CloudOnlyPaths;
             // Do not silence a simultaneous settings change that still needs a reload.
             _quietSnapshot = snapshot == JsonSerializer.Serialize(current, Options) ? snapshot : null;
@@ -78,7 +81,11 @@ public sealed class SyncConfigFile(string path)
                 {
                     var saved = latest.SyncPairs.SingleOrDefault(p => p.Id == pair.Id);
                     if (saved is not null)
-                        pair.CloudOnlyPaths = SameScope(saved, pair) ? saved.CloudOnlyPaths : [];
+                    {
+                        var same = SameScope(saved, pair);
+                        pair.CloudOnlyPaths = same ? saved.CloudOnlyPaths : [];
+                        pair.CloudOnlyDriveIds = same ? saved.CloudOnlyDriveIds : [];
+                    }
                 }
             }
             var snapshot = Publish(config, ct);

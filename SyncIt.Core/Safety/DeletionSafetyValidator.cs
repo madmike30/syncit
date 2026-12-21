@@ -126,7 +126,12 @@ public sealed class DeletionSafetyValidator
             var filter = new GlobFilter();
             baselineCount = 0;
             await foreach (var record in _store.StreamRecordsAsync(pair.Id, SyncSide.Local, ct))
-                if (!record.IsDeleted && filter.IsIncluded(record.RelativePath, pair)) baselineCount++;
+            {
+                if (record.IsDeleted || !filter.IsIncluded(record.RelativePath, pair)) continue;
+                if (pair.CloudOnlyDriveIds.Length > 0 && pair.KeepsDriveItem(
+                    (await _store.GetRecordAsync(pair.Id, SyncSide.Remote, record.RelativePath))?.DriveFileId)) continue;
+                baselineCount++;
+            }
             if (baselineCount == 0) return StartupCheckResult.Ok();
 
             // The folder appears to be empty but we have N baseline records.

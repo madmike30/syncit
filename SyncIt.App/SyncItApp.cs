@@ -1701,7 +1701,8 @@ public sealed partial class SyncItApp : ApplicationContext
                 }
                 if (form.Decision == ReviewAction.Keep)
                 {
-                    SettingsFile.Keep(_config, pair, selected.Select(r => r.RelativePath), ct);
+                    var paths = await engine.KeepPathsAsync(selected, ct);
+                    SettingsFile.Keep(_config, pair, paths, ct, selected.Select(r => r.DriveFileId));
                     engine.ApplyCloudExclusions(pair);
                 }
                 if (form.Decision == ReviewAction.Restore)

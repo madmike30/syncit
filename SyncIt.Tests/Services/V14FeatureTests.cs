@@ -330,6 +330,57 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReviewOpenedBeforeDriveRename_RequiresCurrentNameBeforeDecision(bool keep)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        foreach (var side in new[] { SyncSide.Remote, SyncSide.Local })
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                RelativePath = "before.txt", DriveFileId = "id", DriveRevisionId = "old" });
+        var review = new DeletionRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "before.txt", DriveFileId = "id", TriggerReason = "DeletedLocally" };
+        var file = new DriveFile { Id = "id", Name = "after.txt", MimeType = "text/plain" };
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(file.Name);
+        if (keep)
+        {
+            var paths = await h.Engine.KeepPathsAsync([review], default);
+            paths.Should().BeEmpty("the old name could be reused by a different file");
+            h.Engine.ApplyCloudExclusions(new SyncPair { Id = h.Pair.Id, CloudOnlyPaths = paths.ToArray(), CloudOnlyDriveIds = ["id"] });
+            await Invoke(h.Engine, "HandleRemoteChangeAsync", file, file.Name, h.Pair, CancellationToken.None);
+            Directory.EnumerateFiles(root.Path).Should().BeEmpty();
+            await h.Engine.DisposeAsync();
+            return;
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Engine.RestoreMissingAsync(review, default));
+        h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(items =>
+            items.Count == 1 && items[0].RelativePath == "after.txt" && items[0].DriveFileId == "id"),
+            It.IsAny<CancellationToken>()), Times.Once);
+        h.Del.Verify(d => d.ResolveAsync(h.Pair.Id, It.Is<IReadOnlyCollection<string>>(ids => ids.Contains(review.Id)),
+            false, It.IsAny<CancellationToken>()), Times.Once);
+        Directory.EnumerateFiles(root.Path).Should().BeEmpty();
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task KeepBeforeDriveRename_ExcludesTheSameIdOnLaterChanges()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        h.Engine.ApplyCloudExclusions(new SyncPair { Id = h.Pair.Id, CloudOnlyPaths = ["before.txt"], CloudOnlyDriveIds = ["id"] });
+        foreach (var name in new[] { "after.txt", "again.txt" })
+        {
+            var file = new DriveFile { Id = "id", Name = name, MimeType = "text/plain" };
+            await Invoke(h.Engine, "HandleRemoteChangeAsync", file, name, h.Pair, CancellationToken.None);
+            File.Exists(Path.Combine(root.Path, name)).Should().BeFalse();
+        }
+        h.Drive.VerifyNoOtherCalls();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task LastDownloadPausedForReview_RetriesSamePageOnResume()
     {
@@ -1149,7 +1200,7 @@ public sealed class V14FeatureTests
         var stale = Fresh();
         settings.Save(current);
         await Task.WhenAll(current.SyncPairs.Select(pair => Task.Run(() =>
-            settings.Keep(current, pair, [pair.Id + ".txt"], CancellationToken.None))));
+            settings.Keep(current, pair, [pair.Id + ".txt"], CancellationToken.None, [pair.Id + "-id"]))));
         settings.IsQuietSnapshot(current).Should().BeTrue();
         settings.Save(stale);
         settings.IsQuietSnapshot(stale).Should().BeFalse();
@@ -1160,9 +1211,13 @@ public sealed class V14FeatureTests
         var disk = System.Text.Json.JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(path), options)!;
         disk.SyncPairs[0].CloudOnlyPaths.Should().Equal("a.txt");
         disk.SyncPairs[1].CloudOnlyPaths.Should().Equal("b.txt");
+        disk.SyncPairs[0].KeepsDriveItem("a-id").Should().BeTrue();
+        disk.SyncPairs[1].KeepsDriveItem("b-id").Should().BeTrue();
         stale.SyncPairs[0].RemoteFolderId = "changed";
         settings.Save(stale);
         settings.Load().SyncPairs[0].CloudOnlyPaths.Should().BeEmpty();
+        settings.Load().SyncPairs[0].CloudOnlyDriveIds.Should().BeEmpty();
+        settings.Load().SyncPairs[1].KeepsDriveItem("b-id").Should().BeTrue();
         settings.Load().SyncPairs[1].CloudOnlyPaths.Should().Equal("b.txt");
         Assert.Throws<InvalidOperationException>(() =>
             settings.Keep(current, current.SyncPairs[0], ["wrong.txt"], CancellationToken.None));

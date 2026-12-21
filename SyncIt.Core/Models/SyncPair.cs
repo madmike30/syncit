@@ -96,6 +96,10 @@ public class SyncPair
     // Literal paths, never interpreted as glob expressions.
     public string[] CloudOnlyPaths { get; set; } = [];
 
+    // A reviewed file stays cloud-only even after Drive renames it.
+    public string[] CloudOnlyDriveIds { get; set; } = [];
+    public bool KeepsDriveItem(string? id) => id != null && CloudOnlyDriveIds.Contains(id, StringComparer.Ordinal);
+
 }
 
 /// <summary>Direction of a sync pair.</summary>
