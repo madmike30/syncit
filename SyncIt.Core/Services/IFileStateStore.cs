@@ -26,6 +26,8 @@ public interface IFileStateStore : IDisposable
     /// <summary>Upsert a file record into the baseline.</summary>
     Task UpsertRecordAsync(FileRecord record);
 
+    Task<bool> InventoryPendingAsync(string pairId, CancellationToken ct);
+    Task SetInventoryPendingAsync(string pairId, bool pending, CancellationToken ct);
     Task StagePublicationAsync(PendingPublication item, CancellationToken ct);
     Task<IReadOnlyList<PendingPublication>> PendingPublicationsAsync(string pairId, CancellationToken ct);
     Task DiscardPublicationAsync(string pairId, string path, string identity);

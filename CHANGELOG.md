@@ -4,6 +4,7 @@
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
 - Protect originals through refresh publication and state commit. Keep conflicting edits outside automatic cleanup.
 - Clarify that folder removal propagation from 1.4 is retired.
+- Resume an interrupted initial inventory before starting polling, even across a restart with partial baselines.
 - Retain the current Drive page if review interrupts a transfer, including its last item.
 - Review missing files before expired-token rescan transfers. Preserve the checkpoint while paused and document the per-file decisions.
 - Send missing tracked files to review when a poll or rescan precedes the local watcher. Only explicit Restore may recreate them.

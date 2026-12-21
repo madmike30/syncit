@@ -681,7 +681,10 @@ public sealed class V14FeatureTests
         await reopened.InitializeAsync();
         (await reopened.DeferredDownloadsAsync("pair", default)).Should().Equal(item);
         (await reopened.DeferredDownloadsAsync("other", default)).Should().BeEmpty();
+        await reopened.SetInventoryPendingAsync("pair", true, default);
+        (await reopened.InventoryPendingAsync("pair", default)).Should().BeTrue();
         await reopened.DeletePairAsync("pair");
+        (await reopened.InventoryPendingAsync("pair", default)).Should().BeFalse();
         (await reopened.DeferredDownloadsAsync("pair", default)).Should().BeEmpty();
     }
 

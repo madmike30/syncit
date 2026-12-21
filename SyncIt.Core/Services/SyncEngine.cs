@@ -123,6 +123,7 @@ public sealed partial class SyncEngine : ISyncEngine
     private int _filesUploaded, _filesDownloaded, _conflictsResolved, _errors;
 
     // Semaphore: max 3 concurrent transfers
+    private volatile bool _starting;
     private volatile bool _stopping;
     private long _interruptedTransfers;
 
@@ -193,6 +194,7 @@ public sealed partial class SyncEngine : ISyncEngine
         _logger.LogInformation("Starting sync engine for pair '{Id}': {Local} ↔ {Remote}",
             pair.Id, pair.LocalPath, pair.RemoteFolderName);
 
+        _starting = true;
         // Step 1: Startup safety validation
         SetState(SyncState.Syncing, "Validating...");
         var check = await _safetyValidator.CheckLocalFolderAsync(pair, ct);
@@ -240,12 +242,26 @@ public sealed partial class SyncEngine : ISyncEngine
         Func<CancellationToken, Task>? deferred = null;
         try
         {
-            if (baselineCount == 0)
+            if (baselineCount == 0 || await _stateStore.InventoryPendingAsync(pair.Id, ct))
             {
                 SetState(SyncState.Syncing, "Initial sync...");
-                await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
-                if (_deletionCoordinator.FrozenCount == 0) await InitialSyncAsync(pair, ct);
-                else deferred = token => InitialSyncAsync(pair, token);
+                // The initial Drive cursor predates this inventory. A partial set
+                // of baselines must never count as a completed first scan.
+                await _stateStore.SetInventoryPendingAsync(pair.Id, true, ct);
+                if (baselineCount > 0) await ReconcileLocalChangesAsync(pair, ct, reviewOnly: true);
+                else await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
+                async Task CompareInventoryAsync(CancellationToken token)
+                {
+                    var before = Interlocked.Read(ref _interruptedTransfers);
+                    await InitialSyncAsync(pair, token);
+                    if (_deletionCoordinator.FrozenCount == 0 && before == Interlocked.Read(ref _interruptedTransfers))
+                        await _stateStore.SetInventoryPendingAsync(pair.Id, false, token);
+                }
+                var interruptions = Interlocked.Read(ref _interruptedTransfers);
+                if (_deletionCoordinator.FrozenCount == 0) await CompareInventoryAsync(ct);
+                else deferred = CompareInventoryAsync;
+                if (_deletionCoordinator.FrozenCount > 0 || interruptions != Interlocked.Read(ref _interruptedTransfers))
+                    deferred = CompareInventoryAsync;
             }
             else
             {
@@ -277,6 +293,7 @@ public sealed partial class SyncEngine : ISyncEngine
         if (deferred is not null)
             _startupWork = WaitForReviewAndCompareAsync(deferred, linkedCt);
 
+        _starting = false;
         _consumerTask = Task.Run(async () =>
         {
             try
@@ -319,7 +336,9 @@ public sealed partial class SyncEngine : ISyncEngine
             ct.ThrowIfCancellationRequested();
             try
             {
+                var before = Interlocked.Read(ref _interruptedTransfers);
                 await compare(ct);
+                if (_deletionCoordinator.FrozenCount > 0 || before != Interlocked.Read(ref _interruptedTransfers)) continue;
                 SetState(SyncState.Idle);
                 return;
             }
@@ -374,7 +393,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     public async Task TriggerSyncAsync(CancellationToken ct)
     {
-        if (_stopping || !_startupWork.IsCompletedSuccessfully || IsHeld()) return;
+        if (_starting || _stopping || !_startupWork.IsCompletedSuccessfully || IsHeld()) return;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _internalCts?.Token ?? default);
         await RunSyncCycleAsync(_pair, linked.Token);
     }
@@ -1034,7 +1053,9 @@ public sealed partial class SyncEngine : ISyncEngine
                 "Reconciliation found {New} new local files for pair '{Id}' — running initial sync for them.",
                 newLocalFiles.Count, pair.Id);
             if (_deletionCoordinator.FrozenCount > 0) return newLocalFiles;
+            var before = Interlocked.Read(ref _interruptedTransfers);
             await ReconcileNewFilesViaInitialSyncAsync(pair, newLocalFiles, ct);
+            if (before != Interlocked.Read(ref _interruptedTransfers)) return newLocalFiles;
         }
         else if (deleted + modified == 0)
         {

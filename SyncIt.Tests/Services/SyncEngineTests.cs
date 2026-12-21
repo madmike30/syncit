@@ -138,6 +138,47 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task InterruptedFirstInventory_ReplaysBeforePollingEvenWithPartialState(int records)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.SelectedSubfolders.Clear();
+        var remote = new Google.Apis.Drive.v3.Data.File { Id = "incoming", Name = "new.txt", MimeType = "text/plain" };
+        var frozen = 0;
+        var attempts = 0;
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        _mockDrive.Setup(d => d.GetFileAsync(_pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(remote);
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("cursor");
+        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, SyncSide.Local)).ReturnsAsync(records);
+        _mockStateStore.Setup(s => s.InventoryPendingAsync(_pair.Id, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Local, It.IsAny<CancellationToken>())).Returns(StreamRecords());
+        _mockStateStore.Setup(s => s.SetInventoryPendingAsync(_pair.Id, false, It.IsAny<CancellationToken>()))
+            .Callback(() => completed.TrySetResult()).Returns(Task.CompletedTask);
+        _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(() => Volatile.Read(ref frozen));
+        _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(() => ListFilesWithPaths((remote, "new.txt")));
+        _mockDrive.Setup(d => d.DownloadFileAsync("incoming", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string _, Stream stream, IProgress<long> _, CancellationToken token) =>
+            {
+                await _engine.TriggerSyncAsync(token);
+                if (++attempts == 1) Volatile.Write(ref frozen, 1);
+                stream.Write("new"u8);
+            });
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await _engine.StartAsync(_pair, ct.Token);
+        completed.Task.IsCompleted.Should().BeFalse();
+        _mockDrive.Verify(d => d.ListChangesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        Volatile.Write(ref frozen, 0);
+        await completed.Task.WaitAsync(ct.Token);
+        File.ReadAllText(Path.Combine(root.Path, "new.txt")).Should().Be("new");
+        attempts.Should().Be(2);
+        await ct.CancelAsync();
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task HeldStartup_WaitsThenComparesNewFilesBeforeLiveEvents(bool interruptScan)
