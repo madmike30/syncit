@@ -54,7 +54,13 @@ public static class PathHelper
     public static string ToAbsolute(string rootPath, string relativePath)
     {
         var rel = relativePath.Replace('/', Path.DirectorySeparatorChar);
-        return Path.GetFullPath(Path.Combine(rootPath, rel));
+        var root = Path.GetFullPath(rootPath);
+        var full = Path.GetFullPath(Path.Combine(root, rel));
+        var inside = Path.GetRelativePath(root, full);
+        if (Path.IsPathRooted(rel) || Path.IsPathRooted(inside) || inside == ".." ||
+            inside.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new IOException("Sync path escapes the configured folder.");
+        return full;
     }
 
     /// <summary>

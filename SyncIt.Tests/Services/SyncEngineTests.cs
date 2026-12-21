@@ -103,6 +103,20 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public void AtomicDownloadRename_IsNotQueuedEvenBeforeDestinationCooldown()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        var target = Path.Combine(root.Path, "report.docx");
+        var handler = typeof(SyncEngine).GetMethod("OnLocalRename",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        handler.Invoke(_engine, [_pair, target + ".syncit-tmp-" + Guid.NewGuid().ToString("N"), target]);
+        _mockChangeQueue.Verify(q => q.Enqueue(It.IsAny<ChangeEvent>()), Times.Never);
+        handler.Invoke(_engine, [_pair, target + ".user", target]);
+        _mockChangeQueue.Verify(q => q.Enqueue(It.IsAny<ChangeEvent>()), Times.Once);
+    }
+
+    [Fact]
     public async Task FolderMovedFromExclusion_QueuesNestedFilesAndEmptyFolders()
     {
         using var root = new TempDirectory();

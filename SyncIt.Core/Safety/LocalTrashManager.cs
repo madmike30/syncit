@@ -1,6 +1,4 @@
 using Microsoft.Extensions.Logging;
-using Microsoft.Win32.SafeHandles;
-using System.Runtime.InteropServices;
 using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 
@@ -40,6 +38,7 @@ public sealed class LocalTrashManager
     {
         var trashPath = PrepareDestination(pairId, relativePath);
         if (!File.Exists(localAbsolutePath)) return trashPath;
+        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(trashPath)!);
         File.Move(localAbsolutePath, trashPath, overwrite: false);
         _logger.LogInformation("Moved '{Source}' to trash at '{Dest}'", localAbsolutePath, trashPath);
         return trashPath;
@@ -55,7 +54,6 @@ public sealed class LocalTrashManager
         var trashFolder = Path.Combine(_trashRoot, pairId, timestamp);
         var trashPath   = Path.Combine(trashFolder, relativePath.Replace('/', Path.DirectorySeparatorChar));
 
-        PathHelper.EnsureDirectory(Path.GetDirectoryName(trashPath)!);
 
         // Guard against collision (two deletions of the same relative path in the same second)
         if (File.Exists(trashPath))
@@ -119,55 +117,4 @@ public sealed class LocalTrashManager
                 catch { return 0L; }
             });
     }
-}
-
-internal static class VerifiedFileMove
-{
-    // Hash and rename through one Windows handle. Deny writers and replacement throughout.
-    // A sharing violation or cross-volume destination must never fall back to a path-based move.
-    internal static async Task<string?> TryMoveAsync(string path, Func<string> destinationPath,
-        string expectedHash, Action suppress, CancellationToken ct)
-    {
-        const uint readAndDelete = 0x80000000 | 0x00010000;
-        const uint openExisting = 3;
-        using var handle = CreateFileW(path, readAndDelete, FileShare.Read, IntPtr.Zero, openExisting, 0, IntPtr.Zero);
-        if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        // A symlink or junction may resolve to an unrelated file. Check the actual open handle,
-        // not a second path lookup. Normal Cloud Files placeholders resolve to their own path.
-        var resolved = new System.Text.StringBuilder(32768);
-        var length = GetFinalPathNameByHandleW(handle, resolved, (uint)resolved.Capacity, 0);
-        if (length == 0 || length >= resolved.Capacity) return null;
-        var expected = Path.GetFullPath(path);
-        if (!expected.StartsWith(@"\\?\", StringComparison.Ordinal))
-            expected = expected.StartsWith(@"\\", StringComparison.Ordinal)
-                ? @"\\?\UNC\" + expected[2..] : @"\\?\" + expected;
-        if (!string.Equals(resolved.ToString(), expected, StringComparison.OrdinalIgnoreCase)) return null;
-        using var file = new FileStream(handle, FileAccess.Read);
-        var hash = await System.Security.Cryptography.MD5.HashDataAsync(file, ct);
-        if (!string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase)) return null;
-
-        var destination = Path.GetFullPath(destinationPath());
-        // FILE_RENAME_INFO starts with flags, an aligned null root handle and a DWORD byte count.
-        var name = System.Text.Encoding.Unicode.GetBytes(destination);
-        int lengthOffset = 2 * IntPtr.Size;
-        var info = new byte[lengthOffset + sizeof(int) + name.Length + sizeof(char)];
-        BitConverter.GetBytes(name.Length).CopyTo(info, lengthOffset);
-        name.CopyTo(info, lengthOffset + sizeof(int));
-        ct.ThrowIfCancellationRequested();
-        suppress();
-        const int fileRenameInfo = 3;
-        if (!SetFileInformationByHandle(handle, fileRenameInfo, info, info.Length))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        return destination;
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
-        IntPtr security, uint disposition, uint flags, IntPtr template);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, System.Text.StringBuilder name, uint size, uint flags);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetFileInformationByHandle(SafeFileHandle file, int type, byte[] info, int size);
 }

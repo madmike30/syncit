@@ -151,6 +151,23 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task LocalTrash_RefusesRedirectedTrashRoot()
+    {
+        using var root = new TempDirectory();
+        using var outside = new TempDirectory();
+        var path = Path.Combine(root.Path, "test.txt");
+        var redirected = Path.Combine(root.Path, "trash");
+        Directory.CreateSymbolicLink(redirected, outside.Path);
+        await File.WriteAllTextAsync(path, "original");
+        var hash = await HashHelper.ComputeMd5Async(path);
+        var trash = new LocalTrashManager(redirected, NullLogger<LocalTrashManager>.Instance);
+        await Assert.ThrowsAsync<IOException>(() => trash.MoveVerifiedAsync("pair", path, "test.txt", hash,
+            () => throw new InvalidOperationException("unexpected suppression"), CancellationToken.None));
+        File.ReadAllText(path).Should().Be("original");
+        Directory.EnumerateFileSystemEntries(outside.Path).Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task LocalTrash_NeverMovesTargetOfRedirectedPath()
     {
         using var root = new TempDirectory();

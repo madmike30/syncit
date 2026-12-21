@@ -330,6 +330,31 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DriveMove_RefusesRedirectedDestinationBeforeWriting(bool hasSource)
+    {
+        using var temp = new TempDirectory();
+        using var outside = new TempDirectory();
+        Directory.CreateSymbolicLink(Path.Combine(temp.Path, "link"), outside.Path);
+        var h = await Engine(temp.Path);
+        var source = Path.Combine(temp.Path, "old.txt");
+        await File.WriteAllTextAsync(source, "original");
+        var hash = await HashHelper.ComputeMd5Async(source);
+        if (hasSource)
+            foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
+                await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                    RelativePath = "old.txt", DriveFileId = "id", ContentHash = hash });
+        var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain", Md5Checksum = hash };
+        await Assert.ThrowsAsync<IOException>(() => Invoke(h.Engine, "HandleRemoteChangeAsync",
+            file, "link/new-folder/new.txt", h.Pair, CancellationToken.None));
+        File.ReadAllText(source).Should().Be("original");
+        Directory.EnumerateFileSystemEntries(outside.Path).Should().BeEmpty();
+        h.Drive.VerifyNoOtherCalls();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task BackupOnly_RemoteChangeIsNotDownloaded()
     {

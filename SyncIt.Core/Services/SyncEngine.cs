@@ -496,6 +496,11 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private void OnLocalRename(SyncPair pair, string oldAbsolutePath, string newAbsolutePath)
     {
+        // A create-only download deliberately leaves the destination unsuppressed until it wins
+        // the move. Match the writer's unique source as well, including delayed FSW callbacks.
+        var prefix = newAbsolutePath + ".syncit-tmp-";
+        if (oldAbsolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            Guid.TryParseExact(oldAbsolutePath.AsSpan(prefix.Length), "N", out _)) return;
         if (_atomicWriter.IsInProgress(newAbsolutePath)) return;
 
         var oldRel = TryMakeRelative(pair.LocalPath, oldAbsolutePath);
@@ -1272,6 +1277,8 @@ public sealed partial class SyncEngine : ISyncEngine
         if (!SyncModePolicy.AllowsDownload(pair)) return; // backup only: Drive changes never touch the PC
         var localAbsPath = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
 
+        using var destinationParent = PinnedDirectory.Open(Path.GetDirectoryName(localAbsPath)!);
+
         // Case-only rename on Drive ("notes.txt" -> "Notes.txt"): rename the local file too.
         // Windows treats both names as the same file, so the normal rename path missed it.
         if (file.Id is not null &&
@@ -1335,7 +1342,6 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (IOFile.Exists(source) && tracked is { IsDeleted: false } &&
                     string.Equals(tracked.ContentHash, hash, StringComparison.OrdinalIgnoreCase))
                 {
-                    PathHelper.EnsureDirectory(Path.GetDirectoryName(localAbsPath)!);
                     await VerifiedFileMove.TryMoveAsync(source, () => localAbsPath, hash, () =>
                     {
                         _atomicWriter.SuppressPath(source);
@@ -1582,7 +1588,7 @@ public sealed partial class SyncEngine : ISyncEngine
         if (isFolder)
         {
             var folderLocalPath = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
-            Directory.CreateDirectory(folderLocalPath);
+            using var folder = PinnedDirectory.Open(folderLocalPath);
             await SetOverlayAsync(relativePath, OverlaySyncState.Synced, ct);
             LogActivity(ActivityType.FolderCreated, relativePath, details: "Remote folder synced locally");
             return;

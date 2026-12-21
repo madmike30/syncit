@@ -44,9 +44,9 @@ public sealed class AtomicFileWriter
     {
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
 
+        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(targetPath)!);
         try
         {
-            PathHelper.EnsureDirectory(Path.GetDirectoryName(targetPath)!);
 
             // During a create-only download the destination still belongs to the user.
             var farFuture = DateTimeOffset.UtcNow.AddMinutes(10);
@@ -121,9 +121,9 @@ public sealed class AtomicFileWriter
     {
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
 
+        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(targetPath)!);
         try
         {
-            PathHelper.EnsureDirectory(Path.GetDirectoryName(targetPath)!);
 
             var farFuture = DateTimeOffset.UtcNow.AddMinutes(10);
             _recentWrites[tempPath] = farFuture;
