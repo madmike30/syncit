@@ -1375,12 +1375,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 ? trackedRemote.RelativePath : relativePath;
             if (!await IsUnchangedExportAsync(pair, savedPath, localAbsPath, file.Id, ct))
             {
-                if (file.Id != null && trackedRemote is { IsDeleted: false } && savedPath == trackedRemote.RelativePath &&
-                    await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, savedPath) is
-                        { IsDeleted: false, LocalIdentity: not null, ContentHash: not null } exported &&
-                    exported.DriveFileId == file.Id && exported.LocalIdentity != FileRecord.LegacyIdentity)
-                    await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, savedPath), ct);
-                await ReportOccupiedExportAsync(pair, relativePath);
+                await HoldOccupiedExportAsync(pair, savedPath, file.Id, ct);
                 return;
             }
         }
@@ -2161,6 +2156,18 @@ public sealed partial class SyncEngine : ISyncEngine
     private static bool IsAlreadyExists(IOException ex) =>
         ex.HResult == unchecked((int)0x80070050) || ex.HResult == unchecked((int)0x800700B7);
 
+    private async Task HoldOccupiedExportAsync(SyncPair pair, string savedPath, string? driveId, CancellationToken ct)
+    {
+        if (driveId != null &&
+            await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, savedPath) is { IsDeleted: false } remote &&
+            remote.DriveFileId == driveId &&
+            await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, savedPath) is
+                { IsDeleted: false, LocalIdentity: not null, ContentHash: not null } exported &&
+            exported.DriveFileId == driveId && exported.LocalIdentity != FileRecord.LegacyIdentity)
+            await _stateStore.DeferDownloadAsync(pair.Id, new(driveId, savedPath), ct);
+        await ReportOccupiedExportAsync(pair, savedPath);
+    }
+
     private Task ReportOccupiedExportAsync(SyncPair pair, string relativePath) =>
         pair.ExportGoogleDocs ? ReportCollisionAsync(pair, relativePath,
             "Export skipped because the local path exists. Rename the document in Drive to a unique name to retry.")
@@ -2190,11 +2197,18 @@ public sealed partial class SyncEngine : ISyncEngine
         if (GoogleDocExportMap.TryGetExport(remoteFile.MimeType, pair, out _, out _))
         {
             if (!pair.ExportGoogleDocs || !SyncModePolicy.AllowsDownload(pair)) return;
+            if (remoteFile.Id != null &&
+                await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, remoteFile.Id) is { IsDeleted: false } priorExport &&
+                PathKey.IsCaseOnlyChange(priorExport.RelativePath, relativePath))
+            {
+                await HandleRemoteChangeAsync(remoteFile, relativePath, pair, ct);
+                return;
+            }
             var known = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath);
             if (known is null || known.IsDeleted || known.DriveFileId != remoteFile.Id ||
                 !await IsUnchangedExportAsync(pair, relativePath, localAbsPath, remoteFile.Id, ct))
             {
-                await ReportOccupiedExportAsync(pair, relativePath);
+                await HoldOccupiedExportAsync(pair, relativePath, remoteFile.Id, ct);
                 return;
             }
 

@@ -887,9 +887,11 @@ public sealed class V14FeatureTests
     }
 
     [Theory]
-    [InlineData("Notes")]
-    [InlineData("notes")]
-    public async Task TrackedExport_RetriesAfterOriginalBytesReturn(string liveName)
+    [InlineData("Notes", false)]
+    [InlineData("notes", false)]
+    [InlineData("Notes", true)]
+    [InlineData("notes", true)]
+    public async Task TrackedExport_RetriesAfterOriginalBytesReturn(string liveName, bool rescan)
     {
         using var root = new TempDirectory();
         var h = await Engine(root.Path, p => p.ExportGoogleDocs = true);
@@ -907,7 +909,10 @@ public sealed class V14FeatureTests
             .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.Write("new"u8))
             .Returns(Task.CompletedTask);
         File.WriteAllText(path, "draft");
-        await Invoke(h.Engine, "HandleRemoteChangeAsync", file, liveName + ".docx", h.Pair, CancellationToken.None);
+        if (rescan)
+            await Invoke(h.Engine, "HandleBothExistAsync", liveName + ".docx", path, file, h.Pair, CancellationToken.None);
+        else
+            await Invoke(h.Engine, "HandleRemoteChangeAsync", file, liveName + ".docx", h.Pair, CancellationToken.None);
         var pending = await h.Store.DeferredDownloadsAsync(h.Pair.Id, default);
         pending.Should().ContainSingle();
         File.ReadAllText(path).Should().Be("draft");
