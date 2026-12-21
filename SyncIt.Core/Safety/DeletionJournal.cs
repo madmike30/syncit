@@ -92,15 +92,15 @@ public sealed class DeletionJournal : IDisposable
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            UPDATE deletion_records SET status=@cancelled
+            UPDATE deletion_records SET status=@frozen, trigger_reason='PreviousScope:' || trigger_reason
             WHERE sync_pair_id=@pair AND status IN (@pending,@frozen)
+              AND trigger_reason NOT LIKE 'PreviousScope:%'
               AND NOT EXISTS (SELECT 1 FROM deletion_scopes WHERE pair_id=@pair AND scope=@scope);
             INSERT INTO deletion_scopes(pair_id,scope) VALUES(@pair,@scope)
             ON CONFLICT(pair_id) DO UPDATE SET scope=excluded.scope;
             """;
         cmd.Parameters.AddWithValue("@scope", scope);
         cmd.Parameters.AddWithValue("@pair", pair.Id);
-        cmd.Parameters.AddWithValue("@cancelled", (int)DeletionStatus.Cancelled);
         cmd.Parameters.AddWithValue("@pending", (int)DeletionStatus.Pending);
         cmd.Parameters.AddWithValue("@frozen", (int)DeletionStatus.Frozen);
         await cmd.ExecuteNonQueryAsync(ct);
@@ -128,7 +128,8 @@ public sealed class DeletionJournal : IDisposable
         cmd.Transaction = tx;
         cmd.CommandText = """
             UPDATE deletion_records SET status=@next, grace_cycles=0
-            WHERE sync_pair_id=@pair AND id=@id AND status=@frozen AND (@approve=0 OR side=@local);
+            WHERE sync_pair_id=@pair AND id=@id AND status=@frozen AND (@approve=0 OR
+                (side=@local AND trigger_reason NOT LIKE 'PreviousScope:%' AND trigger_reason NOT LIKE 'OtherVolume:%'));
             """;
         cmd.Parameters.AddWithValue("@pair", pairId);
         cmd.Parameters.AddWithValue("@approve", approve ? 1 : 0);
@@ -161,7 +162,7 @@ public sealed class DeletionJournal : IDisposable
     {
         await using var conn = await OpenAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT side, relative_path FROM deletion_records WHERE sync_pair_id=@pair AND status IN (0,2)";
+        cmd.CommandText = "SELECT side, relative_path FROM deletion_records WHERE sync_pair_id=@pair AND status IN (0,2) AND trigger_reason NOT LIKE 'PreviousScope:%'";
         cmd.Parameters.AddWithValue("@pair", pairId);
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         await using var reader = await cmd.ExecuteReaderAsync(ct);

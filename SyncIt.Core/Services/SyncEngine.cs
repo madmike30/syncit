@@ -321,7 +321,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
     {
-        if (item.SyncPairId != _pair.Id || item.Side != SyncSide.Remote || item.DriveFileId is null ||
+        if (item.ManualOnly || item.SyncPairId != _pair.Id || item.Side != SyncSide.Remote || item.DriveFileId is null ||
             item.TriggerReason == "FolderDeletedLocally" || !_globFilter.IsIncluded(item.RelativePath, _pair))
             throw new InvalidOperationException("This item cannot be restored automatically.");
         var file = await _driveService.GetFileAsync(item.DriveFileId, ct);

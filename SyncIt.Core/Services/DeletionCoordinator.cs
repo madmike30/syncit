@@ -77,10 +77,15 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
 
     private async Task<bool> QueueAsync(SyncPair pair, DeletionRecord[] pendingDeletions, CancellationToken ct)
     {
+        // A Windows rename preserves the entire file. A cross-volume byte copy would
+        // discard named streams, so leave that file in place for manual handling.
+        if (!_trashManager.IsSameVolume(PathHelper.Expand(pair.LocalPath)))
+            pendingDeletions = pendingDeletions.Select(d => d.Side == SyncSide.Local
+                ? d with { TriggerReason = "OtherVolume:" + d.TriggerReason } : d).ToArray();
         var validation = await _validator.ValidateAsync(pair, pendingDeletions, ct);
 
         if (validation.ShouldFreeze || FrozenCount > 0 ||
-            validation.ApprovedDeletions.Any(d => d.Side == SyncSide.Remote || d.TriggerReason is "MissingAtStartup" or "RemovedFromDriveView"))
+            validation.ApprovedDeletions.Any(d => d.ManualOnly || d.Side == SyncSide.Remote || d.TriggerReason is "MissingAtStartup" or "RemovedFromDriveView"))
         {
             // Freeze pending deletions without an explicit decision for this pair
             var retroFrozen = await _journal.FreezeAllPendingAsync(pair.Id, ct);
@@ -142,7 +147,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
             try
             {
                 // Drive deletions are manual. Never execute a legacy or stale remote approval.
-                var path = del.Side == SyncSide.Local && _filter.IsIncluded(del.RelativePath, pair)
+                var path = !del.ManualOnly && del.Side == SyncSide.Local && _filter.IsIncluded(del.RelativePath, pair)
                     ? await TrashUnchangedLocalAsync(del, pair, ct) : null;
                 if (path is null)
                 {

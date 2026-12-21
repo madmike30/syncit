@@ -1717,6 +1717,12 @@ public sealed partial class SyncItApp : ApplicationContext
                 if (form.Decision == ReviewAction.Hold || selected.Length == 0) return;
                 lock (_enginesLock)
                     if (_coordByPair.GetValueOrDefault(pairId) != coordinator) return;
+                if (selected.Any(r => r.ManualOnly))
+                {
+                    if (form.Decision == ReviewAction.Keep && selected.All(r => r.ManualOnly))
+                        await coordinator.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(), false, ct);
+                    return;
+                }
                 if (form.Decision == ReviewAction.Keep)
                 {
                     var before = pair.CloudOnlyPaths;

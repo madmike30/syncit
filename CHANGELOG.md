@@ -1,7 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
-- Review missing tracked children on a single folder event. For cross-volume trash, flush and verify a locked copy before retiring the original by handle.
+- Review missing tracked children on a single folder event. Keep cross-volume files intact and show manual-only notices. Preserve previous setup decisions for inspection without executing them.
 - Ignore atomic download rename notifications even before the destination cooldown starts.
 - Validate and hold destination directories during writes and renames. Refuse redirected paths and preserve the original file.
 - Rename identical local copies in place for Drive moves. Surface occupied destinations and retain the change checkpoint for retry.

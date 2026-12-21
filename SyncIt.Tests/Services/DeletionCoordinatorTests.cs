@@ -150,31 +150,21 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         pending.Should().Be(0); // cancelled, not pending
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CrossVolumeTrash_VerifiesCopyAndPreservesSourceOnCollision(bool collision)
+    [Fact]
+    public async Task CrossVolumeTrash_HoldsWithoutMovingOrApproving()
     {
-        using var root = new TempDirectory();
-        var source = Path.Combine(root.Path, "test.txt");
-        var target = Path.Combine(root.Path, "trash.txt");
-        await File.WriteAllTextAsync(source, "verified");
-        if (collision) await File.WriteAllTextAsync(target, "other");
-        var hash = await HashHelper.ComputeMd5Async(source);
-        Task<string?> Move() => VerifiedFileMove.TryMoveAsync(source, () => target, hash, () => { },
-            CancellationToken.None, copyToTrash: true);
-        if (collision)
-        {
-            await Assert.ThrowsAsync<IOException>(Move);
-            File.ReadAllText(source).Should().Be("verified");
-            File.ReadAllText(target).Should().Be("other");
-        }
-        else
-        {
-            (await Move()).Should().Be(target);
-            File.ReadAllText(target).Should().Be("verified");
-            File.Exists(source).Should().BeFalse();
-        }
+        _pair.LocalPath = Path.GetPathRoot(Path.GetFullPath(_config.LocalTrashPath)) == @"Q:\" ? @"R:\sync" : @"Q:\sync";
+        await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Local));
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Local);
+        (await _coordinator.SubmitAsync(_pair, [item])).Should().BeTrue();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _coordinator.ResolveAsync(_pair.Id, [item.Id], true));
+        await foreach (var held in _journal.GetFrozenAsync(_pair.Id))
+            held.OtherVolume.Should().BeTrue();
+        await _coordinator.ExecuteApprovedAsync(_pair);
+        _coordinator.FrozenCount.Should().Be(1);
+        _mockDrive.VerifyNoOtherCalls();
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], false);
+        _coordinator.FrozenCount.Should().Be(0);
     }
 
     [Fact]
@@ -218,21 +208,31 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         var path = Path.Combine(root.Path, "test.txt");
         await File.WriteAllTextAsync(path, "original");
         var trash = new LocalTrashManager(root.Path, NullLogger<LocalTrashManager>.Instance);
+        await File.WriteAllTextAsync(path + ":SyncItProbe", "metadata");
         var moved = await trash.MoveVerifiedAsync("pair", path, "test.txt", await HashHelper.ComputeMd5Async(path), () =>
         {
             Assert.Throws<IOException>(() => File.WriteAllText(path, "replacement"));
             Assert.Throws<IOException>(() => File.Move(path, path + ".new"));
         }, CancellationToken.None);
         File.ReadAllText(moved!).Should().Be("original");
+        File.ReadAllText(moved + ":SyncItProbe").Should().Be("metadata");
         File.Exists(path).Should().BeFalse();
     }
 
     [Fact]
-    public async Task FirstBinding_CancelsLegacyDecisionsWithoutScope()
+    public async Task FirstBinding_QuarantinesLegacyDecisionsWithoutScope()
     {
         await _journal.RecordAsync(TestHelpers.CreateDeletionRecord(side: SyncSide.Remote));
         await _journal.RecordAsync(TestHelpers.CreateDeletionRecord(side: SyncSide.Local) with { Status = DeletionStatus.Frozen });
         await _journal.BindScopeAsync(_pair);
+        await _journal.BindScopeAsync(_pair);
+        var held = new List<DeletionRecord>();
+        await foreach (var row in _journal.GetFrozenAsync(_pair.Id)) held.Add(row);
+        held.Should().HaveCount(2).And.OnlyContain(r => r.PreviousScope);
+        (await _journal.ActivePathsAsync(_pair.Id, CancellationToken.None)).Should().BeEmpty();
+        var ids = held.Select(r => r.Id).ToArray();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _coordinator.ResolveAsync(_pair.Id, ids, true));
+        await _coordinator.ResolveAsync(_pair.Id, ids, false);
         (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
     }
 
@@ -247,7 +247,9 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         (await _journal.CountActivePendingAsync(_pair.Id)).Should().Be(1);
         _pair.LocalPath = Path.Combine(_pair.LocalPath, "different");
         await _journal.BindScopeAsync(_pair);
-        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
+        (await _journal.CountActivePendingAsync(_pair.Id)).Should().Be(0);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(1);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _coordinator.ResolveAsync(_pair.Id, [item.Id], true));
     }
 
     [Fact]

@@ -44,13 +44,15 @@ internal sealed class DeletionWarningForm : Form
         _files.Columns.Add("Target", 130);
         _files.Columns.Add("Bytes", 115);
         _files.BeginUpdate();
-        foreach (var group in records.GroupBy(r => (Folder: Path.GetDirectoryName(r.RelativePath), r.Side)))
+        foreach (var group in records.GroupBy(r => (Folder: Path.GetDirectoryName(r.RelativePath), r.Side, r.ManualOnly)))
         {
-            var target = group.Key.Side == SyncSide.Remote ? "Keep on Drive" : "Local trash";
+            var target = group.Key.ManualOnly ? "Manual only" : group.Key.Side == SyncSide.Remote ? "Keep on Drive" : "Local trash";
             groups.Items.Add(new ListViewItem(new[] { string.IsNullOrEmpty(group.Key.Folder) ? "(root)" : group.Key.Folder,
                 group.Count().ToString("N0"), target }) { Tag = _files.Items.Count });
             foreach (var r in group)
                 _files.Items.Add(new ListViewItem(new[] {
+                    r.PreviousScope ? $"[Previous setup - review only] {r.RelativePath}" :
+                    r.OtherVolume ? $"[Trash on another drive - handle manually] {r.RelativePath}" :
                     r.TriggerReason == "RemovedFromDriveView" ? $"[Drive unavailable] {r.RelativePath}" : r.RelativePath,
                     target, r.SizeBytes.ToString("N0") }) { Tag = r });
         }
@@ -71,7 +73,7 @@ internal sealed class DeletionWarningForm : Form
             var button = new Button { Text = text, AutoSize = true, Padding = new Padding(6, 3, 6, 3) };
             button.Click += (_, _) =>
             {
-                if (action == ReviewAction.Keep)
+                if (action == ReviewAction.Keep && !_selected.Any(r => r.ManualOnly))
                 {
                     var folders = _selected.Where(r => r.TriggerReason == "FolderDeletedLocally")
                         .Select(r => r.RelativePath.TrimEnd('/') + "/").ToArray();
@@ -101,10 +103,13 @@ internal sealed class DeletionWarningForm : Form
         {
             var selected = _selected;
             select.Enabled = tabs.SelectedIndex == 1;
-            keep.Enabled = select.Enabled && selected.Count > 0;
-            trash.Enabled = keep.Enabled && !recoveryOnly && selected.All(r => r.Side == SyncSide.Local);
-            restore.Enabled = keep.Enabled && selected.All(r => r.Side == SyncSide.Remote && r.TriggerReason != "FolderDeletedLocally");
-            trash.Text = $"Local trash ({selected.Count(r => r.Side == SyncSide.Local):N0})";
+            bool manual = selected.Any(r => r.ManualOnly);
+            bool mixed = manual && selected.Any(r => !r.ManualOnly);
+            keep.Text = mixed ? "Select separately" : manual ? "Dismiss notice" : "Keep && exclude";
+            keep.Enabled = select.Enabled && selected.Count > 0 && !mixed;
+            trash.Enabled = !manual && keep.Enabled && !recoveryOnly && selected.All(r => r.Side == SyncSide.Local);
+            restore.Enabled = !manual && keep.Enabled && selected.All(r => r.Side == SyncSide.Remote && r.TriggerReason != "FolderDeletedLocally");
+            trash.Text = $"Local trash ({selected.Count(r => !r.ManualOnly && r.Side == SyncSide.Local):N0})";
         }
         bool bulk = false;
         _files.ItemChecked += (_, e) =>

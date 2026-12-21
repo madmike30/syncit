@@ -32,6 +32,10 @@ public record class DeletionRecord
     /// <summary>"DeletedLocally" | "DeletedRemotely"</summary>
     public string    TriggerReason { get; set; } = string.Empty;
 
+    public bool PreviousScope => TriggerReason.StartsWith("PreviousScope:", StringComparison.Ordinal);
+    public bool OtherVolume => TriggerReason.StartsWith("OtherVolume:", StringComparison.Ordinal);
+    public bool ManualOnly => PreviousScope || OtherVolume;
+
     public DeletionStatus Status   { get; set; } = DeletionStatus.Pending;
 
     /// <summary>
