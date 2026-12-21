@@ -61,6 +61,14 @@ internal static class VerifiedFileMove
             ? Convert.ToHexString(info) : null;
     }
 
+    internal static bool ReadyForRefresh(string path, string expectedIdentity)
+    {
+        const uint read = 0x80000000, openExisting = 3;
+        using var handle = CreateFileW(path, read, FileShare.Read, IntPtr.Zero, openExisting, 0, IntPtr.Zero);
+        return !handle.IsInvalid && MatchesPath(handle, path) && ReadIdentity(handle) == expectedIdentity &&
+            HasOnlyMainStream(handle);
+    }
+
     private static bool HasOnlyMainStream(SafeFileHandle handle)
     {
         // FILE_STREAM_INFO: one entry, exactly the unnamed data stream. A short

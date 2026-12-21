@@ -2,6 +2,8 @@ using SyncIt.Core.Models;
 
 namespace SyncIt.Core.Services;
 
+public sealed record DeferredDownload(string DriveId, string Path, string? CopyPath = null);
+
 /// <summary>
 /// Persistent storage for the baseline file snapshots used by the three-snapshot diff algorithm.
 /// Backed by SQLite (state.db). All operations stream rather than loading full collections.
@@ -45,6 +47,9 @@ public interface IFileStateStore : IDisposable
 
     /// <summary>Forgets all sync state of one pair (used when its account or remote changes, or it is removed).</summary>
     Task DeletePairAsync(string syncPairId);
+    Task DeferDownloadAsync(string pairId, DeferredDownload item, CancellationToken ct);
+    Task<IReadOnlyList<DeferredDownload>> DeferredDownloadsAsync(string pairId, CancellationToken ct);
+    Task ForgetDownloadAsync(string pairId, string driveId, CancellationToken ct);
 
     // -------------------------------------------------------------------------
     // Pair-level state (page tokens, sync timestamps)

@@ -295,6 +295,69 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Fact]
+    public async Task ClearedStreamCollision_RetriesTrackedDownloadWithoutReplayingPage()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        const string name = "retry.txt";
+        var path = Path.Combine(root.Path, name);
+        await File.WriteAllTextAsync(path, "old");
+        var hash = await HashHelper.ComputeMd5Async(path);
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Local,
+            ContentHash = hash, SizeBytes = 3, ModifiedUtc = File.GetLastWriteTimeUtc(path), LocalIdentity = VerifiedFileMove.ReadIdentity(path) });
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Remote,
+            ContentHash = hash, DriveFileId = "id", DriveRevisionId = "one" });
+        var file = new DriveFile { Id = "id", Name = name, MimeType = "text/plain", HeadRevisionId = "two",
+            Md5Checksum = HashHelper.ComputeMd5(new MemoryStream("new"u8.ToArray())) };
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(name);
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Change>)new[] { new Change { File = file, FileId = "id" } }, "after"));
+        h.Drive.Setup(d => d.ListChangesAsync("after", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Change>)Array.Empty<Change>(), "after"));
+        var downloads = 0;
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) =>
+            {
+                if (++downloads == 1) File.WriteAllText(path + ":notes", "keep");
+                stream.Write("new"u8);
+            }).Returns(Task.CompletedTask);
+        await h.Engine.TriggerSyncAsync(CancellationToken.None);
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("after");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle();
+        await h.Engine.TriggerSyncAsync(CancellationToken.None);
+        File.ReadAllText(path + ":notes").Should().Be("keep");
+        downloads.Should().Be(1);
+        File.Delete(path + ":notes");
+        await h.Engine.TriggerSyncAsync(CancellationToken.None);
+        File.ReadAllText(path).Should().Be("new");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        await h.Engine.TriggerSyncAsync(CancellationToken.None);
+        downloads.Should().Be(2);
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DeferredCopy_SurvivesStoreRestartButNotPairReset()
+    {
+        using var root = new TempDirectory();
+        var path = Path.Combine(root.Path, "test.db");
+        var item = new DeferredDownload("id", "doc.txt", "copy.txt");
+        using (var original = new FileStateStore(path, NullLogger<FileStateStore>.Instance))
+        {
+            await original.InitializeAsync();
+            await original.DeferDownloadAsync("pair", item, default);
+        }
+        using var reopened = new FileStateStore(path, NullLogger<FileStateStore>.Instance);
+        await reopened.InitializeAsync();
+        (await reopened.DeferredDownloadsAsync("pair", default)).Should().Equal(item);
+        (await reopened.DeferredDownloadsAsync("other", default)).Should().BeEmpty();
+        await reopened.DeletePairAsync("pair");
+        (await reopened.DeferredDownloadsAsync("pair", default)).Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

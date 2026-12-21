@@ -654,6 +654,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 return true;
             }
 
+            var deferred = await _stateStore.DeferredDownloadsAsync(pair.Id, ct);
             var removals = new List<DeletionRecord>();
             foreach (var change in changes)
             {
@@ -691,6 +692,8 @@ public sealed partial class SyncEngine : ISyncEngine
             // Journal the entire page before advancing its checkpoint, with only one review.
             if (removals.Count > 0) await _deletionCoordinator.SubmitAsync(pair, removals, ct);
             await _stateStore.SavePageTokenAsync(pair.Id, newToken);
+            if (deferred.Count > 0 && SyncModePolicy.AllowsDownload(pair))
+                await RetryDeferredAsync(pair, deferred, changes, ct);
 
             // Execute any approved deletions
             await _deletionCoordinator.ExecuteApprovedAsync(pair, ct);
@@ -1587,6 +1590,56 @@ public sealed partial class SyncEngine : ISyncEngine
         finally { _transferSlim.Release(); }
     }
 
+    // Retry an earlier page independently of the changes cursor. Never replay a
+    // stored Drive payload, treat a missing local file as consent, or upload on
+    // an ordinary retry. Revalidate the live pair, identity, path and revision.
+    private async Task RetryDeferredAsync(SyncPair pair, IReadOnlyList<DeferredDownload> pending,
+        IReadOnlyList<Change> changes, CancellationToken ct)
+    {
+        var changed = changes.Select(c => c.FileId).ToHashSet(StringComparer.Ordinal);
+        foreach (var item in pending)
+        {
+            if (_deletionCoordinator.FrozenCount > 0) return;
+            if (changed.Contains(item.DriveId)) continue;
+            try
+            {
+                if (!_globFilter.IsIncluded(item.Path, pair)) continue;
+                var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, item.Path);
+                var local = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, item.Path);
+                if (baseline is not { IsDeleted: false } || baseline.DriveFileId != item.DriveId ||
+                    local is not { IsDeleted: false, LocalIdentity: not null, ContentHash: not null })
+                {
+                    await _stateStore.ForgetDownloadAsync(pair.Id, item.DriveId, ct);
+                    continue;
+                }
+
+                var path = PathHelper.ToAbsolute(pair.LocalPath, item.Path);
+                var identity = local.LocalIdentity == FileRecord.LegacyIdentity
+                    ? VerifiedFileMove.ReadIdentity(path) : local.LocalIdentity;
+                if (identity is null || !VerifiedFileMove.ReadyForRefresh(path, identity)) continue;
+                if (item.CopyPath != null && (pair.ConflictPolicy.Resolution != ConflictResolution.KeepBoth ||
+                    Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, item.CopyPath)))) continue;
+                if (item.CopyPath is null &&
+                    !string.Equals(local.ContentHash, await HashHelper.ComputeMd5Async(path, ct), StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var file = await _driveService.GetFileAsync(item.DriveId, ct);
+                if (file is null || file.Id != item.DriveId || file.Trashed == true) continue;
+                var actual = await _driveService.GetRelativePathAsync(item.DriveId, pair.RemoteFolderId, ct);
+                if (actual is null || !PathKey.Comparer.Equals(GetRemoteSyncRelativePath(file, actual), item.Path)) continue;
+                if (item.CopyPath == null)
+                    await DownloadRemoteFileAsync(file, item.Path, pair, ct);
+                else if (await BuildLocalRecordAsync(pair.Id, item.Path, path) is { } current &&
+                         current.LocalIdentity == identity && pair.ConflictPolicy.Resolution == ConflictResolution.KeepBoth)
+                    await ResolveConflictAsync(current, file, item.Path, pair, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Deferred download will retry for {Path}", item.Path);
+            }
+        }
+    }
+
     private async Task DownloadNewRemoteItemAsync(DriveFile file, string relativePath, SyncPair pair, CancellationToken ct)
     {
         // The local scan may predate a long user review. Never replace a file created since then.
@@ -1669,6 +1722,7 @@ public sealed partial class SyncEngine : ISyncEngine
             return false;
         }
 
+        FileRecord? previous = null;
         await _transferSlim.WaitAsync(ct);
         try
         {
@@ -1680,7 +1734,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             // Capture the synchronized version before any network wait. Never give a
             // concurrent save to the transfer merely because it now occupies this path.
-            var previous = !restore && !conflictCopy && Path.Exists(outputPath)
+            previous = !restore && !conflictCopy && Path.Exists(outputPath)
                 ? await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath) : null;
             var isExport = !string.IsNullOrEmpty(exportMime);
             var legacy = previous?.LocalIdentity == FileRecord.LegacyIdentity;
@@ -1786,8 +1840,10 @@ public sealed partial class SyncEngine : ISyncEngine
         {
             TransferTracker.Fail(pair.Id, relativePath, "Download destination changed.");
             await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
+            if (previous?.LocalIdentity != null && file.Id != null && conflictLocal is null)
+                await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, relativePath), ct);
             if (conflictCopy)
-                await ReportCollisionAsync(pair, relativePath, "Keep Both paused. Rename the existing conflict copy and retry. Drive was not updated.");
+                await ReportCollisionAsync(pair, relativePath, "Keep Both paused. Rename the existing conflict copy and use Sync Now to retry. Drive was not updated.");
             else if (!string.IsNullOrEmpty(exportMime))
                 await ReportOccupiedExportAsync(pair, relativePath);
             else
@@ -1985,7 +2041,11 @@ public sealed partial class SyncEngine : ISyncEngine
                     await ReportCollisionAsync(pair, relativePath, "Cannot verify a separate conflict copy. Review both files manually.");
                     return;
                 }
-                if (!await DownloadRemoteFileAsync(remoteFile, copy, pair, ct, conflictCopy: true)) return;
+                if (!await DownloadRemoteFileAsync(remoteFile, copy, pair, ct, conflictCopy: true))
+                {
+                    await _stateStore.DeferDownloadAsync(pair.Id, new(driveId, relativePath, copy), ct);
+                    return;
+                }
                 var copyPath = PathHelper.ToAbsolute(pair.LocalPath, copy);
                 if (!IOFile.Exists(localAbsPath) || !IOFile.Exists(copyPath) ||
                     !string.Equals(await HashHelper.ComputeMd5Async(copyPath, ct), remoteFile.Md5Checksum, StringComparison.OrdinalIgnoreCase))

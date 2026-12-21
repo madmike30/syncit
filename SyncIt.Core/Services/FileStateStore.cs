@@ -92,6 +92,13 @@ public sealed class FileStateStore : IFileStateStore
             ) STRICT;
             """, ct);
 
+        await ExecuteNonQueryAsync(conn, """
+            CREATE TABLE IF NOT EXISTS deferred_downloads (
+                pair TEXT NOT NULL, drive_id TEXT NOT NULL, path TEXT NOT NULL, copy_path TEXT,
+                PRIMARY KEY (pair, drive_id)
+            ) STRICT;
+            """, ct);
+
         _logger.LogDebug("FileStateStore initialized.");
     }
 
@@ -134,6 +141,8 @@ public sealed class FileStateStore : IFileStateStore
                 mime_type      = excluded.mime_type,
                 recorded_utc   = excluded.recorded_utc;
             """;
+        if (record.Side == SyncSide.Remote && record.DriveFileId != null)
+            cmd.CommandText += " DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@driveId;";
         AddRecordParams(cmd, record);
         await cmd.ExecuteNonQueryAsync();
     }
@@ -228,7 +237,7 @@ public sealed class FileStateStore : IFileStateStore
     {
         await using var conn = await OpenAsync();
         await using var cmd  = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM file_records WHERE sync_pair_id=@p; DELETE FROM pair_state WHERE sync_pair_id=@p;";
+        cmd.CommandText = "DELETE FROM file_records WHERE sync_pair_id=@p; DELETE FROM pair_state WHERE sync_pair_id=@p; DELETE FROM deferred_downloads WHERE pair=@p;";
         cmd.Parameters.AddWithValue("@p", syncPairId);
         await cmd.ExecuteNonQueryAsync();
     }
@@ -236,6 +245,41 @@ public sealed class FileStateStore : IFileStateStore
     // -------------------------------------------------------------------------
     // Pair-level state
     // -------------------------------------------------------------------------
+
+    public async Task DeferDownloadAsync(string pairId, DeferredDownload item, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT OR REPLACE INTO deferred_downloads(pair,drive_id,path,copy_path) VALUES(@p,@id,@path,@copy)";
+        cmd.Parameters.AddWithValue("@p", pairId);
+        cmd.Parameters.AddWithValue("@id", item.DriveId);
+        cmd.Parameters.AddWithValue("@path", item.Path);
+        cmd.Parameters.AddWithValue("@copy", (object?)item.CopyPath ?? DBNull.Value);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<DeferredDownload>> DeferredDownloadsAsync(string pairId, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT drive_id,path,copy_path FROM deferred_downloads WHERE pair=@p";
+        cmd.Parameters.AddWithValue("@p", pairId);
+        var pending = new List<DeferredDownload>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            pending.Add(new(reader.GetString(0), reader.GetString(1), reader["copy_path"] as string));
+        return pending;
+    }
+
+    public async Task ForgetDownloadAsync(string pairId, string driveId, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM deferred_downloads WHERE pair=@p AND drive_id=@id";
+        cmd.Parameters.AddWithValue("@p", pairId);
+        cmd.Parameters.AddWithValue("@id", driveId);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
 
     public async Task<string?> GetPageTokenAsync(string syncPairId)
     {

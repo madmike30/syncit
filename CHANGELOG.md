@@ -2,6 +2,7 @@
 
 ## 1.5.0 - Release candidate
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
+- Persist blocked tracked downloads and Keep Both copies separately from the Drive cursor. Sync Now and later polls retry eligible items after local blockers clear.
 - Preserve the first pre-upgrade binary outside automatic cleanup on a verified same-ID refresh. Require matching history, size, timestamp and bytes. Never use legacy identity for rename or deletion.
 - Resolve Prefer Remote only after preserving the exact compared edit. Require a separate verified Keep Both copy before updating Drive. Never report skipped publication as resolved.
 - Use one staged, create-only publication path for small and large Drive downloads and Workspace exports. Preserve concurrent saves and report conflicts before advancing.
