@@ -1323,6 +1323,7 @@ public sealed partial class SyncEngine : ISyncEngine
                  await VerifiedFileMove.TryMoveAsync(oldAbs, () => localAbsPath, oldLocal.ContentHash,
                      move => _atomicWriter.CommitMove(oldAbs, localAbsPath, move), ct, oldLocal.LocalIdentity) is null))
             {
+                await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, byId.RelativePath), ct);
                 await ReportCollisionAsync(pair, relativePath, "Rename skipped. The original local file could not be verified. Review both copies.");
                 return;
             }
@@ -1412,6 +1413,8 @@ public sealed partial class SyncEngine : ISyncEngine
         if (localBaseline?.LocalIdentity is { } expected && expected != FileRecord.LegacyIdentity && IOFile.Exists(localAbsPath) &&
             VerifiedFileMove.ReadIdentity(localAbsPath) != expected)
         {
+            if (file.Id is not null)
+                await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, relativePath), ct);
             await ReportCollisionAsync(pair, relativePath, "Local file replaced. Review both copies before synchronizing.");
             return;
         }
@@ -1619,18 +1622,26 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (identity is null || !VerifiedFileMove.ReadyForRefresh(path, identity)) continue;
                 if (item.CopyPath != null && (pair.ConflictPolicy.Resolution != ConflictResolution.KeepBoth ||
                     Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, item.CopyPath)))) continue;
-                if (item.CopyPath is null &&
-                    !string.Equals(local.ContentHash, await HashHelper.ComputeMd5Async(path, ct), StringComparison.OrdinalIgnoreCase))
-                    continue;
-
                 var file = await _driveService.GetFileAsync(item.DriveId, ct);
                 if (file is null || file.Id != item.DriveId || file.Trashed == true) continue;
                 var actual = await _driveService.GetRelativePathAsync(item.DriveId, pair.RemoteFolderId, ct);
-                if (actual is null || !PathKey.Comparer.Equals(GetRemoteSyncRelativePath(file, actual), item.Path)) continue;
-                if (item.CopyPath == null)
-                    await DownloadRemoteFileAsync(file, item.Path, pair, ct);
-                else if (await BuildLocalRecordAsync(pair.Id, item.Path, path) is { } current &&
-                         current.LocalIdentity == identity && pair.ConflictPolicy.Resolution == ConflictResolution.KeepBoth)
+                if (actual is null) continue;
+                var livePath = GetRemoteSyncRelativePath(file, actual);
+                if (livePath is null || !PathKey.Comparer.Equals(livePath, item.Path) ||
+                    !_globFilter.IsIncluded(livePath, pair)) continue;
+                // A deferred conflict is a reason to compare again, not a decision to upload.
+                // Undoing a local edit leaves only Drive changed, even with the original mtime.
+                var current = await BuildLocalRecordAsync(pair.Id, item.Path, path);
+                if (current is null || current.LocalIdentity != identity) continue;
+                if (string.Equals(current.ContentHash, local.ContentHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (PathKey.IsCaseOnlyChange(item.Path, livePath))
+                        await HandleRemoteChangeAsync(file, livePath, pair, ct);
+                    else
+                        await DownloadRemoteFileAsync(file, item.Path, pair, ct);
+                }
+                else if (item.CopyPath != null && pair.ConflictPolicy.Resolution == ConflictResolution.KeepBoth &&
+                         SyncModePolicy.AllowsDownload(pair))
                     await ResolveConflictAsync(current, file, item.Path, pair, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1842,9 +1853,8 @@ public sealed partial class SyncEngine : ISyncEngine
             await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
             if (previous?.LocalIdentity != null && file.Id != null && conflictLocal is null)
                 await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, relativePath), ct);
-            if (conflictCopy)
-                await ReportCollisionAsync(pair, relativePath, "Keep Both paused. Rename the existing conflict copy and use Sync Now to retry. Drive was not updated.");
-            else if (!string.IsNullOrEmpty(exportMime))
+            if (conflictCopy) return false; // The caller knows whether this conflict can be retried.
+            if (!string.IsNullOrEmpty(exportMime))
                 await ReportOccupiedExportAsync(pair, relativePath);
             else
                 await ReportCollisionAsync(pair, relativePath,
@@ -2043,12 +2053,20 @@ public sealed partial class SyncEngine : ISyncEngine
                 }
                 if (!await DownloadRemoteFileAsync(remoteFile, copy, pair, ct, conflictCopy: true))
                 {
-                    await _stateStore.DeferDownloadAsync(pair.Id, new(driveId, relativePath, copy), ct);
+                    var tracked = baseline is { IsDeleted: false, ContentHash: not null, LocalIdentity: not null } &&
+                        await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath) is { IsDeleted: false } known &&
+                        known.DriveFileId == driveId;
+                    if (tracked)
+                        await _stateStore.DeferDownloadAsync(pair.Id, new(driveId, relativePath, copy), ct);
+                    await ReportCollisionAsync(pair, copy, tracked
+                        ? "Keep Both paused. Rename the existing conflict copy and use Sync Now to retry. Drive was not updated."
+                        : "Keep Both paused without shared history. Compare both files manually and rename the Drive item to a unique name. Drive was not updated.");
                     return;
                 }
                 var copyPath = PathHelper.ToAbsolute(pair.LocalPath, copy);
                 if (!IOFile.Exists(localAbsPath) || !IOFile.Exists(copyPath) ||
-                    !string.Equals(await HashHelper.ComputeMd5Async(copyPath, ct), remoteFile.Md5Checksum, StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(await HashHelper.ComputeMd5Async(copyPath, ct), remoteFile.Md5Checksum, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(await HashHelper.ComputeMd5Async(localAbsPath, ct), localRecord.ContentHash, StringComparison.OrdinalIgnoreCase))
                 {
                     await ReportCollisionAsync(pair, relativePath, "A conflict copy changed. Drive was not updated. Review both files manually.");
                     return;

@@ -295,8 +295,10 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
-    [Fact]
-    public async Task ClearedStreamCollision_RetriesTrackedDownloadWithoutReplayingPage()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClearedCollision_RetriesRemoteOnlyWhenLocalMatchesBaseline(bool revertedConflict)
     {
         using var root = new TempDirectory();
         var h = await Engine(root.Path);
@@ -331,11 +333,53 @@ public sealed class V14FeatureTests
         File.ReadAllText(path + ":notes").Should().Be("keep");
         downloads.Should().Be(1);
         File.Delete(path + ":notes");
+        if (revertedConflict)
+        {
+            h.Pair.ConflictPolicy.Resolution = ConflictResolution.KeepBoth;
+            await h.Store.DeferDownloadAsync(h.Pair.Id, new("id", name, "free-copy.txt"), default);
+        }
         await h.Engine.TriggerSyncAsync(CancellationToken.None);
         File.ReadAllText(path).Should().Be("new");
         (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
         await h.Engine.TriggerSyncAsync(CancellationToken.None);
         downloads.Should().Be(2);
+        await h.Engine.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData("original.txt")]
+    [InlineData("Original.txt")]
+    public async Task ReplacedFile_RetriesAfterTrackedOriginalReturns(string liveName)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        const string name = "original.txt";
+        var path = Path.Combine(root.Path, name);
+        await File.WriteAllTextAsync(path, "old");
+        var hash = await HashHelper.ComputeMd5Async(path);
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Local,
+            ContentHash = hash, SizeBytes = 3, ModifiedUtc = File.GetLastWriteTimeUtc(path), LocalIdentity = VerifiedFileMove.ReadIdentity(path) });
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Remote,
+            ContentHash = hash, DriveFileId = "id", DriveRevisionId = "one" });
+        var file = new DriveFile { Id = "id", Name = liveName, MimeType = "text/plain", HeadRevisionId = "two",
+            Md5Checksum = HashHelper.ComputeMd5(new MemoryStream("new"u8.ToArray())) };
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(liveName);
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.Write("new"u8))
+            .Returns(Task.CompletedTask);
+        File.Move(path, path + ".saved");
+        File.WriteAllText(path, "draft");
+        await Invoke(h.Engine, "HandleRemoteChangeAsync", file, liveName, h.Pair, CancellationToken.None);
+        var pending = await h.Store.DeferredDownloadsAsync(h.Pair.Id, default);
+        pending.Should().ContainSingle();
+        File.ReadAllText(path).Should().Be("draft");
+        File.Move(path, path + ".draft");
+        File.Move(path + ".saved", path);
+        await Invoke(h.Engine, "RetryDeferredAsync", h.Pair, pending, Array.Empty<Change>(), CancellationToken.None);
+        Directory.GetFiles(root.Path).Select(Path.GetFileName).Should().Contain(liveName);
+        File.ReadAllText(path).Should().Be("new");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
         await h.Engine.DisposeAsync();
     }
 
