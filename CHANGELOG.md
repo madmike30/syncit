@@ -1,7 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
-- Clear each verified restore from the review queue even if a later file fails.
+- Allow parent folders created by an earlier child restore. Clear each verified restore from the review queue even if a later file fails.
 - Verify backup-only protection for both confirmed Drive trash and lost access.
 - Hold ambiguous Drive removals for explicit review and normalize Google document exports during recovery.
 - Review missing tracked folders, support restoring empty directories and recheck for children before trashing. Compare new files with Drive after a hold before processing live changes.

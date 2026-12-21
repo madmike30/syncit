@@ -143,6 +143,19 @@ public sealed class SyncEngineTests : IAsyncLifetime
         review!.TriggerReason.Should().Be("MissingAtStartup");
         await _engine.RestoreMissingAsync(review, ct.Token);
         Directory.Exists(Path.Combine(root.Path, "empty")).Should().BeTrue();
+        // Restoring a child first creates its parent directory.
+        var parent = review with { RelativePath = "parent", Id = "parent-id", DriveFileId = "parent-drive" };
+        var child = Path.Combine(root.Path, "parent", "child.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(child)!);
+        await File.WriteAllTextAsync(child, "preserve");
+        _mockDrive.Setup(d => d.GetFileAsync("parent-drive", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Google.Apis.Drive.v3.Data.File { Id = "parent-drive", MimeType = remote.MimeType });
+        _mockDrive.Setup(d => d.GetRelativePathAsync("parent-drive", _pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync("parent");
+        _mockGlobFilter.Setup(f => f.IsIncluded("parent", _pair)).Returns(true);
+        await _engine.RestoreMissingAsync(parent, ct.Token);
+        File.ReadAllText(child).Should().Be("preserve");
+        _mockDeletionCoordinator.Verify(d => d.ResolveAsync(_pair.Id,
+            It.Is<IReadOnlyCollection<string>>(ids => ids.Contains("parent-id")), false, It.IsAny<CancellationToken>()), Times.Once);
         await ct.CancelAsync();
     }
 

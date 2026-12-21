@@ -307,11 +307,13 @@ public sealed partial class SyncEngine : ISyncEngine
             !PathKey.Comparer.Equals(GetRemoteSyncRelativePath(file, remotePath), item.RelativePath))
             throw new InvalidOperationException("The Drive item has changed. Review it again.");
         var path = PathHelper.ToAbsolute(_pair.LocalPath, item.RelativePath);
-        if (IOFile.Exists(path) || Directory.Exists(path) || !Directory.Exists(_pair.LocalPath))
+        var folder = file.MimeType == "application/vnd.google-apps.folder";
+        if (IOFile.Exists(path) || (!folder && Directory.Exists(path)) || !Directory.Exists(_pair.LocalPath))
             throw new InvalidOperationException("The local location changed. Restore stopped.");
-        await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true);
-        var restored = file.MimeType == "application/vnd.google-apps.folder"
-            ? Directory.Exists(path) : IOFile.Exists(path);
+        // A selected child may have created its parent during an earlier restore.
+        if (!folder || !Directory.Exists(path))
+            await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true);
+        var restored = folder ? Directory.Exists(path) : IOFile.Exists(path);
         if (!restored) throw new IOException("Restore could not be verified.");
         // Finish each successful file before attempting the next or observing shutdown.
         await _deletionCoordinator.ResolveAsync(_pair.Id, [item.Id], false, CancellationToken.None);
