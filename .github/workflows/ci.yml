@@ -1,7 +1,7 @@
 ﻿name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, codex/syncit-safety]
   pull_request:
 permissions:
   contents: read
@@ -13,6 +13,9 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - run: dotnet restore SyncIt.sln
-      - run: dotnet build SyncIt.sln -c Release --no-restore
-      - run: dotnet test SyncIt.sln -c Release --no-build --verbosity normal
+      - name: Restore
+        run: dotnet restore SyncIt.sln
+      - name: Build
+        run: dotnet build SyncIt.sln -c Release --no-restore
+      - name: Test
+        run: dotnet test SyncIt.sln -c Release --no-build --verbosity normal

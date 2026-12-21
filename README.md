@@ -47,6 +47,7 @@ A lightweight, bidirectional Google Drive sync tool for Windows. Keep a local fo
 - **Backup only mode** — PC → Drive, never changes files on the PC; optionally keep deleted files on Drive
 - **Notifications** for conflicts, deletions and mass-deletion protection (can be turned off)
 - **Map a folder to any My Drive folder** (e.g. `My Drive / Work`), not only the drive root
+- **Preview & check health** compares metadata for enabled pairs and flags duplicate Drive names. It does not resolve duplicates or verify matching file contents.
 - **Version history & restore** — right-click a synced file → SyncIt → **Version history…** to restore an older Drive version (the current copy goes to the SyncIt trash first); **Tools → Restore deleted files** takes items out of the Drive trash
 - **Preview before the first sync** — a new folder shows how many files will upload, download, already match or conflict (and that nothing is deleted) before you start it
 - **Docs/Sheets/Slides export per folder** — choose docx/odt/pdf/…, xlsx/ods/csv/…, pptx/odp/pdf; copies can be read-only and are never uploaded back as duplicates
@@ -69,7 +70,7 @@ Google Drive for desktop is the right choice for most people. SyncIt is for peop
 | **Shared drives** | ✅ sync a shared drive with a local folder | ✅ (streamed) |
 | **Conflict rule per folder** (LastWriteWins, KeepBoth, PreferLocal, PreferRemote) | ✅ | Automatic; no per-folder choice |
 | **Exclude patterns** (`*.bak`, `node_modules/**`, …) per folder | ✅ | ❌ |
-| **Deletion safety**: grace period, mass-delete freeze that waits for your approval, local trash, deletion journal | ✅ | Deletes sync through (Drive trash only) |
+| **Deletion safety**: review missing startup files, approve selected items, keep cloud-only paths or restore to PC. Live deletes still use a grace period. | ✅ | Deletes sync through (Drive trash only) |
 | Docs/Sheets/Slides **exported to .docx/.xlsx/.pptx** so they open offline in Office | ✅ | Shortcut files that open in the browser |
 | Explorer status icons | ✅ | ✅ |
 | Bandwidth limits | ✅ | ✅ |

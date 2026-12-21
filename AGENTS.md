@@ -39,7 +39,7 @@ The sync root is always Google Drive root (`"root"` alias). Users select which D
 
 ### Deletion safety pipeline (3 layers)
 1. **Baseline validation** — only delete files with known sync history
-2. **Threshold freeze** — if >50 pending deletions, freeze ALL and require user approval via dialog
+2. **Threshold freeze** — freeze on the configured count limit, at least three items affecting 20% of the baseline, offline missing paths or local folder deletes. Only reviewed IDs can be approved
 3. **Grace period** — deletions wait 2 poll cycles (~60s) before executing; soft-delete to Drive Trash / local `.syncit-trash`
 
 ### Echo detection
@@ -54,7 +54,7 @@ Google Apps files (Docs, Sheets, etc.) use Export API, not Download. `GoogleDocE
 
 ### Initial sync & reconciliation
 - **Initial sync** (no baselines): Lists remote files via `ListFilesWithPathsAsync` (builds paths during traversal — no extra API calls per file), compares against local files. Both-exist → hash compare, local-only → upload, remote-only → download. Uses `Parallel.ForEachAsync` with concurrency 8.
-- **Reconciliation** (has baselines): Checks baselines against local filesystem. Missing files → deletion events, modified files → change events. New files without baselines (e.g. newly added subfolder) go through `ReconcileNewFilesViaInitialSyncAsync` which lists remote files first to avoid blind re-uploads.
+- **Reconciliation** (has baselines): Checks baselines against local filesystem. Missing tracked files → one frozen review, modified files → change events. New files without baselines (e.g. newly added subfolder) go through `ReconcileNewFilesViaInitialSyncAsync` which lists remote files first to avoid blind re-uploads.
 
 ### Memory optimization
 - Workstation GC with concurrent collection (client app, not server)
@@ -109,7 +109,7 @@ wscript SyncIt.vbs
 dotnet test SyncIt.Tests/
 ```
 
-The `SyncIt.vbs` script launches `publish/SyncIt.exe` silently. `SyncIt.bat` also works but shows a brief console flash.
+The `SyncIt.vbs` script launches the per-user installed SyncIt executable silently. `SyncIt.bat` also works but shows a brief console flash.
 
 ## Configuration
 
@@ -138,7 +138,7 @@ Config lives at `%APPDATA%\SyncIt\syncit.json`. Key settings:
 ## Important Patterns
 
 ### SyncEngine lifecycle
-`StartAsync` → safety check → cancel stale frozen deletions → ensure page token → **validate remote folder access** → setup FSW → initial sync (if no baseline) or reconciliation (if baselines exist) → start consumer task + poll loop concurrently. Initial sync uses `Parallel.ForEachAsync` with bounded concurrency (8) for uploads, downloads, and hash comparisons.
+`StartAsync` → safety check → ensure page token → setup FSW → **validate remote folder access** → preserve pending reviews → initial sync (if no baseline) or reconciliation (if baselines exist) → start consumer task + poll loop concurrently. Initial sync uses `Parallel.ForEachAsync` with bounded concurrency (8) for uploads, downloads, and hash comparisons.
 
 ### Selective folder sync flow
 1. User opens Dashboard → clicks "Select folders" → `SelectFoldersForm` opens
