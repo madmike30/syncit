@@ -208,7 +208,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
         if (string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
         return await _trashManager.MoveVerifiedAsync(pair.Id, path, del.RelativePath, baseline.ContentHash,
-            () => _atomicWriter.SuppressPath(path), ct);
+            move => _atomicWriter.CommitMove(path, null, move), ct);
     }
 
     public async Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct = default)

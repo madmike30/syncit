@@ -175,13 +175,34 @@ public sealed class AtomicFileWriter
         }
     }
 
-    /// <summary>
-    /// Mark a path as "recently written" so FSW events for it are suppressed.
-    /// Use this when moving/deleting a file outside of WriteAsync (e.g. local trash moves).
-    /// </summary>
-    public void SuppressPath(string path)
+    private readonly Dictionary<string, (string? Target, DateTimeOffset Until)> _moves = new(StringComparer.OrdinalIgnoreCase);
+    private int _moveCount;
+
+    // Serialize the short native rename with its watcher callback. A failed operation
+    // publishes no suppression. Writes and creates are never suppressed by a rename.
+    internal void CommitMove(string source, string? target, Action move)
     {
-        _recentWrites[path] = DateTimeOffset.UtcNow.Add(CooldownWindow);
+        lock (_moves)
+        {
+            _moves.Remove(source);
+            move();
+            var now = DateTimeOffset.UtcNow;
+            _moves[source] = (target, now + CooldownWindow);
+            if (++_moveCount % 100 == 0)
+                foreach (var key in _moves.Where(x => x.Value.Until <= now).Select(x => x.Key).ToArray())
+                    _moves.Remove(key);
+        }
+    }
+
+    internal bool ConsumeMove(string source, string? target)
+    {
+        lock (_moves)
+        {
+            if (!_moves.TryGetValue(source, out var move) ||
+                !string.Equals(move.Target, target, StringComparison.OrdinalIgnoreCase)) return false;
+            _moves.Remove(source);
+            return DateTimeOffset.UtcNow < move.Until;
+        }
     }
 
     /// <summary>

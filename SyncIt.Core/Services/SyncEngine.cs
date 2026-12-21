@@ -456,6 +456,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private void OnLocalChange(SyncPair pair, ChangeKind kind, string absolutePath)
     {
+        if (kind == ChangeKind.Deleted && _atomicWriter.ConsumeMove(absolutePath, null)) return;
         // Skip if this write was triggered by us (atomic download)
         if (_atomicWriter.IsInProgress(absolutePath)) return;
 
@@ -501,7 +502,7 @@ public sealed partial class SyncEngine : ISyncEngine
         var prefix = newAbsolutePath + ".syncit-tmp-";
         if (oldAbsolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
             Guid.TryParseExact(oldAbsolutePath.AsSpan(prefix.Length), "N", out _)) return;
-        if (_atomicWriter.IsInProgress(newAbsolutePath)) return;
+        if (_atomicWriter.ConsumeMove(oldAbsolutePath, newAbsolutePath)) return;
 
         var oldRel = TryMakeRelative(pair.LocalPath, oldAbsolutePath);
         var newRel = TryMakeRelative(pair.LocalPath, newAbsolutePath);
@@ -1305,11 +1306,7 @@ public sealed partial class SyncEngine : ISyncEngine
             var oldAbs = PathHelper.ToAbsolute(pair.LocalPath, byId.RelativePath);
             if (IOFile.Exists(oldAbs))
             {
-                var temp = oldAbs + ".syncit-tmp-rename";
-                _atomicWriter.SuppressPath(oldAbs);
-                _atomicWriter.SuppressPath(localAbsPath);
-                IOFile.Move(oldAbs, temp);
-                IOFile.Move(temp, localAbsPath);
+                _atomicWriter.CommitMove(oldAbs, localAbsPath, () => IOFile.Move(oldAbs, localAbsPath));
             }
             var oldLocal = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, byId.RelativePath);
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, byId.RelativePath);
@@ -1359,11 +1356,8 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (IOFile.Exists(source) && tracked is { IsDeleted: false } &&
                     string.Equals(tracked.ContentHash, hash, StringComparison.OrdinalIgnoreCase))
                 {
-                    await VerifiedFileMove.TryMoveAsync(source, () => localAbsPath, hash, () =>
-                    {
-                        _atomicWriter.SuppressPath(source);
-                        _atomicWriter.SuppressPath(localAbsPath);
-                    }, ct);
+                    await VerifiedFileMove.TryMoveAsync(source, () => localAbsPath, hash,
+                        move => _atomicWriter.CommitMove(source, localAbsPath, move), ct);
                 }
             }
 

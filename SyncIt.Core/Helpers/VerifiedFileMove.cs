@@ -47,7 +47,7 @@ internal static class VerifiedFileMove
     // Hash and rename through one Windows handle. Deny writers and replacement throughout.
     // A sharing violation or cross-volume destination must never fall back to a path-based move.
     internal static async Task<string?> TryMoveAsync(string path, Func<string> destinationPath,
-        string expectedHash, Action suppress, CancellationToken ct)
+        string expectedHash, Action<Action> commit, CancellationToken ct)
     {
         const uint readAndDelete = 0x80000000 | 0x00010000;
         const uint openExisting = 3;
@@ -69,10 +69,12 @@ internal static class VerifiedFileMove
         BitConverter.GetBytes(name.Length).CopyTo(info, lengthOffset);
         name.CopyTo(info, lengthOffset + sizeof(int));
         ct.ThrowIfCancellationRequested();
-        suppress();
-        const int fileRenameInfo = 3;
-        if (!SetFileInformationByHandle(handle, fileRenameInfo, info, info.Length))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        commit(() =>
+        {
+            const int fileRenameInfo = 3;
+            if (!SetFileInformationByHandle(handle, fileRenameInfo, info, info.Length))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        });
         return destination;
     }
 

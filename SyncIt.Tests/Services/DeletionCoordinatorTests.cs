@@ -179,7 +179,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         var hash = await HashHelper.ComputeMd5Async(path);
         var trash = new LocalTrashManager(redirected, NullLogger<LocalTrashManager>.Instance);
         await Assert.ThrowsAsync<IOException>(() => trash.MoveVerifiedAsync("pair", path, "test.txt", hash,
-            () => throw new InvalidOperationException("unexpected suppression"), CancellationToken.None));
+            _ => throw new InvalidOperationException("unexpected suppression"), CancellationToken.None));
         File.ReadAllText(path).Should().Be("original");
         Directory.EnumerateFileSystemEntries(outside.Path).Should().BeEmpty();
     }
@@ -195,10 +195,34 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         File.CreateSymbolicLink(link, target);
         var trash = new LocalTrashManager(root.Path, NullLogger<LocalTrashManager>.Instance);
         var moved = await trash.MoveVerifiedAsync("pair", link, "link.txt", await HashHelper.ComputeMd5Async(link),
-            () => throw new InvalidOperationException("must not suppress a refused move"), CancellationToken.None);
+            _ => throw new InvalidOperationException("must not suppress a refused move"), CancellationToken.None);
         moved.Should().BeNull();
         File.ReadAllText(target).Should().Be("identical");
         File.Exists(link).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task FailedNativeMove_DoesNotSuppressSubsequentEdits()
+    {
+        using var root = new TempDirectory();
+        var source = Path.Combine(root.Path, "test.txt");
+        var target = Path.Combine(root.Path, "occupied.txt");
+        await File.WriteAllTextAsync(source, "original");
+        await File.WriteAllTextAsync(target, "other");
+        var hash = await HashHelper.ComputeMd5Async(source);
+        var writer = new AtomicFileWriter(NullLogger<AtomicFileWriter>.Instance);
+        await Assert.ThrowsAsync<System.ComponentModel.Win32Exception>(() => VerifiedFileMove.TryMoveAsync(
+            source, () => target, hash, move => writer.CommitMove(source, target, move), CancellationToken.None));
+        writer.IsInProgress(source).Should().BeFalse();
+        writer.IsInProgress(target).Should().BeFalse();
+        writer.ConsumeMove(source, target).Should().BeFalse();
+        var success = target + ".new";
+        await VerifiedFileMove.TryMoveAsync(source, () => success, hash,
+            move => writer.CommitMove(source, success, move), CancellationToken.None);
+        writer.IsInProgress(success).Should().BeFalse();
+        writer.ConsumeMove(source, target).Should().BeFalse();
+        writer.ConsumeMove(source, success).Should().BeTrue();
+        writer.ConsumeMove(source, success).Should().BeFalse();
     }
 
     [Fact]
@@ -209,10 +233,11 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         await File.WriteAllTextAsync(path, "original");
         var trash = new LocalTrashManager(root.Path, NullLogger<LocalTrashManager>.Instance);
         await File.WriteAllTextAsync(path + ":SyncItProbe", "metadata");
-        var moved = await trash.MoveVerifiedAsync("pair", path, "test.txt", await HashHelper.ComputeMd5Async(path), () =>
+        var moved = await trash.MoveVerifiedAsync("pair", path, "test.txt", await HashHelper.ComputeMd5Async(path), move =>
         {
             Assert.Throws<IOException>(() => File.WriteAllText(path, "replacement"));
             Assert.Throws<IOException>(() => File.Move(path, path + ".new"));
+            move();
         }, CancellationToken.None);
         File.ReadAllText(moved!).Should().Be("original");
         File.ReadAllText(moved + ":SyncItProbe").Should().Be("metadata");
