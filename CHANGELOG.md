@@ -1,17 +1,17 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
-- Keep prior reviews accessible offline and remember explicit approval by journal ID across startup scans.
+- Keep Drive folders on local deletion and review files separately. Bind decisions to the sync roots, lock local files through verification and rename, and save exclusions atomically.\n- Keep prior reviews accessible offline and remember explicit approval by journal ID across startup scans.
 - Include children when moving folders out of exclusions and retry deferred comparisons before processing live changes.
 - Package the candidate installer and identical executable for one day after branch CI. Check desktop sign-in configuration without starting the app.
 - Preserve excluded Drive sources on local rename and journal a page of Drive removals together.
 - Verify content before local trash even if timestamps changed. Keep edited files.
 - Allow recovery while an empty root remains halted. Apply exclusions to retained engines and recognize tracked folder deletes.
-- Preserve new local files during remote-only downloads. Keep watcher events visible on failed restores and process approved children before their parent.
+- Preserve new local files during remote-only downloads. Keep watcher events visible on failed restores and keep Drive parent folders.
 - Allow parent folders created by an earlier child restore. Clear each verified restore from the review queue even if a later file fails.
 - Verify backup-only protection for both confirmed Drive trash and lost access.
 - Hold ambiguous Drive removals for explicit review and normalize Google document exports during recovery.
-- Review missing tracked folders, support restoring empty directories and recheck for children before trashing. Compare new files with Drive after a hold before processing live changes.
+- Restore empty directories from legacy reviews. Compare new files with Drive after a hold before processing live changes.
 - Verify Windows branch builds with an exact-revision CI gate and refresh the native SQLite bundle.
 - Hold missing startup files for one review per pair. Show the frozen count, affected folders, individual targets and sizes. Keep unselected items on hold.
 - Support literal cloud-only exclusions, restoring missing files without overwriting a new local copy, and confirming a specific reviewed selection.

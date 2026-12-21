@@ -134,20 +134,29 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         await foreach (var del in _journal.GetReadyToExecuteAsync(pair.Id, ct))
             ready.Add(del);
 
-        // An approved child must be processed before rechecking whether its parent is empty.
-        foreach (var del in ready.OrderByDescending(r => r.RelativePath.Count(c => c is '/' or '\\')))
+        foreach (var del in ready)
         {
-            var record = del; // local var so ExecuteSingleDeletionAsync can update TrashPath
+            var record = del;
             try
             {
                 if (!_filter.IsIncluded(del.RelativePath, pair) ||
-                    (del.Side == SyncSide.Remote && !await StillMissingAsync(del, pair, ct)) ||
-                    (del.Side == SyncSide.Local && !await SafeToTrashLocalAsync(del, pair, ct)))
+                    (del.Side == SyncSide.Remote && !await StillMissingAsync(del, pair, ct)))
                 {
                     await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Cancelled, ct: ct);
                     continue;
                 }
-                record = await ExecuteSingleDeletionAsync(record, pair, ct);
+                if (del.Side == SyncSide.Local)
+                {
+                    var path = await TrashUnchangedLocalAsync(del, pair, ct);
+                    if (path is null)
+                    {
+                        await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Cancelled, ct: ct);
+                        continue;
+                    }
+                    record = del with { TrashPath = path };
+                }
+                else
+                    await _driveService.TrashFileAsync(del.DriveFileId!, ct);
                 await _journal.UpdateStatusAsync(record.Id, DeletionStatus.Executed, DateTime.UtcNow, record.TrashPath, ct: ct);
                 await _stateStore.MarkDeletedAsync(record.SyncPairId, record.Side, record.RelativePath);
 
@@ -185,23 +194,21 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         }
     }
 
-    private async Task<bool> SafeToTrashLocalAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
+    private async Task<string?> TrashUnchangedLocalAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
     {
-        if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair) || string.IsNullOrEmpty(del.DriveFileId)) return false;
+        if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair) || string.IsNullOrEmpty(del.DriveFileId)) return null;
         var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
         // A removal could be lost access. Only a reviewed removal may proceed on a 404.
         if (remote is null ? del.TriggerReason != "RemovedFromDriveView" :
-            remote.Trashed != true || remote.Id != del.DriveFileId) return false;
+            remote.Trashed != true || remote.Id != del.DriveFileId) return null;
         var source = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
-        if (source?.DriveFileId != del.DriveFileId || source.ModifiedUtc != del.ModifiedUtc) return false;
+        if (source?.DriveFileId != del.DriveFileId || source.ModifiedUtc != del.ModifiedUtc) return null;
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
-        if (baseline is null || baseline.IsDeleted) return false;
+        if (baseline is null || baseline.IsDeleted) return null;
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
-        var change = FastChangeDetector.CheckLocalFile(path, baseline);
-        if (change is not (ChangeResult.Unchanged or ChangeResult.NeedsHash)) return false;
-        if (string.IsNullOrEmpty(baseline.ContentHash)) return change == ChangeResult.Unchanged;
-        var hash = await HashHelper.ComputeMd5Async(path, ct);
-        return string.Equals(hash, baseline.ContentHash, StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
+        return await _trashManager.MoveVerifiedAsync(pair.Id, path, del.RelativePath, baseline.ContentHash,
+            () => _atomicWriter.SuppressPath(path), ct);
     }
 
     private async Task<bool> StillMissingAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
@@ -217,15 +224,9 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var relative = await _driveService.GetRelativePathAsync(del.DriveFileId, pair.RemoteFolderId, ct);
         if (relative is null || !PathKey.Comparer.Equals(
             GoogleDocExportMap.LocalPathFor(remote.MimeType, pair, relative), del.RelativePath)) return false;
-        if (remote.MimeType == "application/vnd.google-apps.folder")
-        {
-            // Check even after explicit approval. Children can arrive while a review is open.
-            await foreach (var child in _driveService.ListFilesAsync(del.DriveFileId, ct))
-                return false;
-            if (del.TriggerReason == "FolderDeletedLocally") return true;
-            if (del.TriggerReason != "MissingAtStartup") return false;
-        }
-        else if (del.TriggerReason == "FolderDeletedLocally") return false;
+        // Also protects approvals carried over from versions that queued folder trash.
+        if (remote.MimeType == "application/vnd.google-apps.folder" || del.TriggerReason == "FolderDeletedLocally")
+            return false;
         // File decisions have to match the reviewed baseline.
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
         return baseline is { IsDeleted: false } && baseline.DriveFileId == del.DriveFileId &&
@@ -259,36 +260,6 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
             _logger.LogWarning("Re-notifying about {Count} frozen deletions from previous session for pair {PairId}.", frozen.Count, syncPairId);
             DeletionFreezeTriggered?.Invoke(syncPairId, frozen);
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // Private execution
-    // -------------------------------------------------------------------------
-
-    private async Task<DeletionRecord> ExecuteSingleDeletionAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
-    {
-        if (del.Side == SyncSide.Remote)
-        {
-            await _driveService.TrashFileAsync(del.DriveFileId!, ct);
-        }
-        else
-        {
-            // Remote file was deleted → move local copy to .syncit-trash
-            var localPath = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
-            if (File.Exists(localPath))
-            {
-                // Suppress FSW event for the file disappearing — we're moving it, not the user
-                _atomicWriter.SuppressPath(localPath);
-                var trashPath = _trashManager.MoveToTrash(pair.Id, localPath, del.RelativePath);
-                del = del with { TrashPath = trashPath };
-            }
-            else
-            {
-                _logger.LogDebug("Local file '{Path}' already gone — no trash move needed.", localPath);
-            }
-        }
-
-        return del;
     }
 
 }

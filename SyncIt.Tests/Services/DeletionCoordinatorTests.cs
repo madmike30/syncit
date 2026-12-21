@@ -150,6 +150,36 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task LocalTrash_VerifiesAndMovesThroughOneLockedHandle()
+    {
+        using var root = new TempDirectory();
+        var path = Path.Combine(root.Path, "test.txt");
+        await File.WriteAllTextAsync(path, "original");
+        var trash = new LocalTrashManager(root.Path, NullLogger<LocalTrashManager>.Instance);
+        var moved = await trash.MoveVerifiedAsync("pair", path, "test.txt", await HashHelper.ComputeMd5Async(path), () =>
+        {
+            Assert.Throws<IOException>(() => File.WriteAllText(path, "replacement"));
+            Assert.Throws<IOException>(() => File.Move(path, path + ".new"));
+        }, CancellationToken.None);
+        File.ReadAllText(moved!).Should().Be("original");
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task RootChange_InvalidatesPreviouslyApprovedDeletion()
+    {
+        await _journal.BindScopeAsync(_pair);
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
+        await _journal.RecordAsync(item with { Status = DeletionStatus.Frozen });
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
+        await _journal.BindScopeAsync(_pair);
+        (await _journal.CountActivePendingAsync(_pair.Id)).Should().Be(1);
+        _pair.LocalPath = Path.Combine(_pair.LocalPath, "different");
+        await _journal.BindScopeAsync(_pair);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
+    }
+
+    [Fact]
     public async Task StartupRescan_PreservesExplicitApprovalForSameRecord()
     {
         await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));
@@ -232,7 +262,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task StartupApproval_CanOnlyTrashAnEmptyTrackedFolder(bool hasChild)
+    public async Task StartupApproval_NeverTrashesDriveFolders(bool hasChild)
     {
         _pair.LocalPath = Path.GetTempPath();
         var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: Guid.NewGuid().ToString(), graceCycles: 0);
@@ -254,7 +284,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         }
         _mockDrive.Setup(d => d.ListFilesAsync("folder", It.IsAny<CancellationToken>())).Returns(Contents(hasChild));
         await _coordinator.ExecuteApprovedAsync(_pair);
-        _mockDrive.Verify(d => d.TrashFileAsync("folder", It.IsAny<CancellationToken>()), hasChild ? Times.Never() : Times.Once());
+        _mockDrive.Verify(d => d.TrashFileAsync("folder", It.IsAny<CancellationToken>()), Times.Never());
         (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
     }
 
@@ -290,7 +320,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ParentQueuedFirst_IsRecheckedAfterChild()
+    public async Task LegacyParentApproval_OnlyTrashesReviewedChild()
     {
         _pair.LocalPath = Path.GetTempPath();
         var folder = Guid.NewGuid().ToString();
@@ -318,7 +348,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         }
         _mockDrive.Setup(d => d.ListFilesAsync(folder, It.IsAny<CancellationToken>())).Returns(Contents());
         await _coordinator.ExecuteApprovedAsync(_pair);
-        order.Should().Equal(folder + "/child", folder);
+        order.Should().Equal(folder + "/child");
     }
 
     [Fact]

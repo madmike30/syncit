@@ -34,13 +34,13 @@ public sealed class DeletionSafetyValidatorTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ValidateAsync_LocalFolderDelete_WithoutBaseline_IsApproved_OthersStillRejected()
+    public async Task ValidateAsync_UntrackedFilesAndFolders_AreRejected()
     {
         var folder = new DeletionRecord { SyncPairId = _pair.Id, RelativePath = "Old", Side = SyncSide.Remote, DriveFileId = "fold", TriggerReason = "FolderDeletedLocally" };
         var phantom = new DeletionRecord { SyncPairId = _pair.Id, RelativePath = "ghost.txt", Side = SyncSide.Remote, DriveFileId = "g", TriggerReason = "DeletedLocally" };
         var noId = new DeletionRecord { SyncPairId = _pair.Id, RelativePath = "Old2", Side = SyncSide.Remote, TriggerReason = "FolderDeletedLocally" };
         var result = await _validator.ValidateAsync(_pair, new[] { folder, phantom, noId });
-        result.ApprovedDeletions.Select(d => d.RelativePath).Should().Equal("Old");
+        result.ApprovedDeletions.Should().BeEmpty();
     }
 
     [Fact]

@@ -303,7 +303,7 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
-    public async Task DeletedLocalFolder_QueuesDriveFolderForTrash_WhenAllContentIsKnown()
+    public async Task DeletedLocalFolder_KeepsDriveFolderEvenWhenAllContentIsKnown()
     {
         using var temp = new TempDirectory();
         var h = await Engine(temp.Path);
@@ -312,9 +312,8 @@ public sealed class V14FeatureTests
         h.Drive.Setup(d => d.ListFilesWithPathsAsync("fold", "", It.IsAny<CancellationToken>()))
             .Returns(() => Items((new DriveFile { Id = "s", MimeType = "application/vnd.google-apps.folder" }, "sub")));
         await Invoke(h.Engine, "HandleLocalDeleteAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Deleted, RelativePath = "SyncIt-Test" }, h.Pair, CancellationToken.None);
-        h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(l =>
-            l.Count == 1 && l[0].DriveFileId == "fold" && l[0].Side == SyncSide.Remote && l[0].TriggerReason == "FolderDeletedLocally"),
-            It.IsAny<CancellationToken>()), Times.Once);
+        h.Del.Verify(d => d.SubmitAsync(h.Pair, It.IsAny<IReadOnlyList<DeletionRecord>>(),
+            It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -336,7 +335,7 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
-    public async Task ExistingFolderBaseline_UsesFolderReviewForLiveDelete()
+    public async Task ExistingFolderBaseline_KeepsDriveFolderOnLiveDelete()
     {
         using var temp = new TempDirectory();
         var h = await Engine(temp.Path);
@@ -344,8 +343,8 @@ public sealed class V14FeatureTests
             RelativePath = "tracked", DriveFileId = "id", MimeType = "application/vnd.google-apps.folder" });
         await Invoke(h.Engine, "HandleLocalDeleteAsync", new ChangeEvent { SyncPairId = h.Pair.Id,
             Kind = ChangeKind.Deleted, RelativePath = "tracked" }, h.Pair, CancellationToken.None);
-        h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(rows =>
-            rows.Single().TriggerReason == "FolderDeletedLocally"), It.IsAny<CancellationToken>()), Times.Once);
+        h.Del.Verify(d => d.SubmitAsync(h.Pair, It.IsAny<IReadOnlyList<DeletionRecord>>(),
+            It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -355,7 +354,7 @@ public sealed class V14FeatureTests
         var h = await Engine(temp.Path);
         foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
             await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
-                RelativePath = "missing", DriveFileId = "id", MimeType = "application/vnd.google-apps.folder" });
+                RelativePath = "missing.txt", DriveFileId = "id", MimeType = "text/plain" });
         await h.Engine.StartAsync(h.Pair, CancellationToken.None);
         h.Engine.RecoveryOnly.Should().BeTrue();
         h.Engine.Resume();

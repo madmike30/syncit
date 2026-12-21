@@ -91,7 +91,7 @@ internal sealed class DeletionWarningForm : Form
             var selected = _selected;
             select.Enabled = tabs.SelectedIndex == 1;
             keep.Enabled = select.Enabled && selected.Count > 0;
-            trash.Enabled = keep.Enabled && !recoveryOnly;
+            trash.Enabled = keep.Enabled && !recoveryOnly && selected.All(r => r.TriggerReason != "FolderDeletedLocally");
             restore.Enabled = keep.Enabled && selected.All(r => r.Side == SyncSide.Remote && r.TriggerReason != "FolderDeletedLocally");
             trash.Text = $"Review deletion ({selected.Count:N0})";
         }

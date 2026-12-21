@@ -70,7 +70,7 @@ Google Drive for desktop is the right choice for most people. SyncIt is for peop
 | **Shared drives** | ✅ sync a shared drive with a local folder | ✅ (streamed) |
 | **Conflict rule per folder** (LastWriteWins, KeepBoth, PreferLocal, PreferRemote) | ✅ | Automatic; no per-folder choice |
 | **Exclude patterns** (`*.bak`, `node_modules/**`, …) per folder | ✅ | ❌ |
-| **Deletion safety**: review missing startup files, approve selected items, keep cloud-only paths or restore to PC. Live deletes still use a grace period. | ✅ | Deletes sync through (Drive trash only) |
+| **Deletion safety**: review missing startup files, approve selected items, keep cloud-only paths or restore to PC. Local folder deletion keeps the Drive folder. Child files are checked separately. Live file deletes use a grace period. | ✅ | Deletes sync through (Drive trash only) |
 | Docs/Sheets/Slides **exported to .docx/.xlsx/.pptx** so they open offline in Office | ✅ | Shortcut files that open in the browser |
 | Explorer status icons | ✅ | ✅ |
 | Bandwidth limits | ✅ | ✅ |

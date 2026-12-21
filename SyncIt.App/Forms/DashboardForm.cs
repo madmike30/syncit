@@ -515,14 +515,12 @@ public sealed class DashboardForm : Form
                 AutoEllipsis = true,
             };
 
-            var stateLabel = new Label
-            {
-                Text      = pairStateText,
-                Font      = new Font("Segoe UI", 8.5f),
-                ForeColor = pairColor,
-                AutoSize  = true,
-                Location  = new Point(28, 28),
-            };
+            Label stateLabel = pair.PendingDeletions > 0 ? new LinkLabel { LinkColor = AccentBlue } : new Label();
+            stateLabel.Text = pairStateText;
+            stateLabel.Font = new Font("Segoe UI", 8.5f);
+            stateLabel.ForeColor = pairColor;
+            stateLabel.AutoSize = true;
+            stateLabel.Location = new Point(28, 28);
 
             var pathLabel = new Label
             {
@@ -619,11 +617,11 @@ public sealed class DashboardForm : Form
                 stateLabel.Text = $"Sync paused • {pair.PendingDeletions:N0} on hold • Review changes →";
                 stateLabel.ForeColor = AccentBlue;
                 stateLabel.Cursor = Cursors.Hand;
-                stateLabel.Click += (_, _) => ReviewRequested?.Invoke(pairId);
+                ((LinkLabel)stateLabel).LinkClicked += (_, _) => ReviewRequested?.Invoke(pairId);
             }
             var preview = new LinkLabel
             {
-                Text = "Preview & check health", AutoSize = true,
+                Text = "Preview && check health", AutoSize = true,
                 Location = new Point(card.Width - 200, 64), Anchor = AnchorStyles.Top | AnchorStyles.Right
             };
             preview.LinkClicked += (_, _) => PreviewRequested?.Invoke(pairId);

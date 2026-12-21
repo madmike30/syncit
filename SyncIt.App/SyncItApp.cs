@@ -392,7 +392,13 @@ public sealed partial class SyncItApp : ApplicationContext
     private async Task SaveConfigQuietlyAsync(CancellationToken ct = default)
     {
         _suppressConfigReload = true;
-        try { await File.WriteAllTextAsync(ConfigPath, JsonSerializer.Serialize(_config, WriteOpts), ct); }
+        try
+        {
+            var temp = ConfigPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(_config, WriteOpts), ct);
+            ct.ThrowIfCancellationRequested();
+            File.Move(temp, ConfigPath, overwrite: true);
+        }
         finally
         {
             // let the file watcher event (debounced) pass before re-enabling reloads
@@ -618,6 +624,7 @@ public sealed partial class SyncItApp : ApplicationContext
 
             var deletionJournal = CreateDeletionJournal();
             await deletionJournal.InitializeAsync(ct);
+            await deletionJournal.BindScopeAsync(pair, ct);
 
             var trashManager    = new LocalTrashManager(_config.LocalTrashPath, CreateLogger<LocalTrashManager>());
             var safetyValidator = new DeletionSafetyValidator(_config, stateStore, deletionJournal, CreateLogger<DeletionSafetyValidator>());

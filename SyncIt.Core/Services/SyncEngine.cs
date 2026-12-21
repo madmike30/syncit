@@ -872,7 +872,8 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (SyncModePolicy.PropagatesLocalDeletes(pair))
                 {
                     var remote = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, rec.RelativePath);
-                    if (remote is { IsDeleted: false, DriveFileId: not null })
+                    if (remote is { IsDeleted: false, DriveFileId: not null } &&
+                        remote.MimeType != "application/vnd.google-apps.folder")
                         missing.Add(new DeletionRecord
                         {
                             SyncPairId = pair.Id, Side = SyncSide.Remote, RelativePath = rec.RelativePath,
@@ -1142,15 +1143,8 @@ public sealed partial class SyncEngine : ISyncEngine
         }
         else if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is not null)
         {
-            // Not on Drive yet under the old name: upload the new path (create before delete)
-            var oldBaseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, ev.OldRelativePath);
-            await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct); // updates both baselines
-
-            // Only trash old Drive file after upload succeeds — prevents data loss on failure
-            if (oldBaseline?.DriveFileId is not null)
-                await _driveService.TrashFileAsync(oldBaseline.DriveFileId, ct);
-
-            // Clean up old path baselines
+            // No known Drive identity at the old name. Never infer a delete from a later lookup.
+            await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct);
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, ev.OldRelativePath);
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Local, ev.OldRelativePath);
             LogActivity(ActivityType.Renamed, ev.RelativePath, details: $"Renamed from {ev.OldRelativePath}");
@@ -1233,11 +1227,9 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, ev.RelativePath);
-        if (baseline is null)
-        {
-            await TrySubmitFolderDeleteAsync(ev.RelativePath, pair, ct);
-            return;
-        }
+        // A folder can gain children between a Drive listing and a trash request.
+        // Leave the container intact. Child files have their own baseline and review.
+        if (baseline is null || baseline.MimeType == "application/vnd.google-apps.folder") return;
 
         var deletion = new DeletionRecord
         {
@@ -1247,8 +1239,7 @@ public sealed partial class SyncEngine : ISyncEngine
             DriveFileId   = baseline.DriveFileId,
             SizeBytes     = baseline.SizeBytes,
             ModifiedUtc   = baseline.ModifiedUtc,
-            TriggerReason = baseline.MimeType == "application/vnd.google-apps.folder"
-                ? "FolderDeletedLocally" : "DeletedLocally",
+            TriggerReason = "DeletedLocally",
         };
 
         await _deletionCoordinator.SubmitAsync(pair, new[] { deletion }, ct);
@@ -1267,64 +1258,6 @@ public sealed partial class SyncEngine : ISyncEngine
             }
         }
     }
-
-    /// <summary>
-    /// A local folder was deleted: trash the matching Drive folder too - but only when every file
-    /// inside it on Drive is one SyncIt knows (has a baseline), so nothing that never reached this PC
-    /// is thrown away. It goes through the deletion coordinator (grace period + mass-delete protection).
-    /// </summary>
-    private async Task TrySubmitFolderDeleteAsync(string relativePath, SyncPair pair, CancellationToken ct)
-    {
-        var abs = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
-        if (Directory.Exists(abs) || IOFile.Exists(abs) || !Directory.Exists(pair.LocalPath))
-        {
-            _logger.LogDebug("Local delete of '{Path}' has no remote baseline - nothing to propagate.", relativePath);
-            return;
-        }
-
-        var folderId = pair.RemoteFolderId;
-        DriveFileLite? folder = null;
-        foreach (var seg in relativePath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries))
-        {
-            // FindFileAsync skips Google types (folders included), so look folders up explicitly.
-            var f = await _driveService.FindFolderAsync(folderId, seg, ct);
-            if (f?.Id is null) { folder = null; break; }
-            folder = new DriveFileLite(f.Id);
-            folderId = f.Id;
-        }
-        if (folder is null)
-        {
-            _logger.LogDebug("Local delete of '{Path}': no matching Drive folder.", relativePath);
-            return;
-        }
-
-        var prefix = relativePath.Replace('\\', '/').TrimEnd('/') + "/";
-        await foreach (var (file, rel) in _driveService.ListFilesWithPathsAsync(folder.Id, "", ct))
-        {
-            if (file.MimeType == "application/vnd.google-apps.folder") continue;
-            if (await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, prefix + rel) is null &&
-                await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, prefix + rel) is null)
-            {
-                _logger.LogInformation("Not trashing Drive folder '{Path}': it contains '{File}' that was never synced to this PC.", relativePath, rel);
-                return;
-            }
-        }
-
-        await _deletionCoordinator.SubmitAsync(pair, new[]
-        {
-            new DeletionRecord
-            {
-                SyncPairId    = pair.Id,
-                RelativePath  = relativePath.Replace('\\', '/'),
-                Side          = SyncSide.Remote,
-                DriveFileId   = folder.Id,
-                TriggerReason = "FolderDeletedLocally",
-            },
-        }, ct);
-        LogActivity(ActivityType.FolderDeleted, relativePath, details: "Folder deleted on this PC - Drive folder queued for trash");
-    }
-
-    private sealed record DriveFileLite(string Id);
 
     // -------------------------------------------------------------------------
     // Remote change handlers

@@ -1,4 +1,6 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
 using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 
@@ -36,17 +38,55 @@ public sealed class LocalTrashManager
     /// </summary>
     public string MoveToTrash(string pairId, string localAbsolutePath, string relativePath)
     {
+        var trashPath = PrepareDestination(pairId, relativePath);
+        if (!File.Exists(localAbsolutePath)) return trashPath;
+        File.Move(localAbsolutePath, trashPath, overwrite: false);
+        _logger.LogInformation("Moved '{Source}' to trash at '{Dest}'", localAbsolutePath, trashPath);
+        return trashPath;
+    }
+
+    // Hash and rename through one Windows handle. Deny writers and replacement throughout.
+    // A sharing violation or cross-volume destination must never fall back to a path-based move.
+    internal async Task<string?> MoveVerifiedAsync(string pairId, string path, string relativePath,
+        string expectedHash, Action suppress, CancellationToken ct)
+    {
+        const uint readAndDelete = 0x80000000 | 0x00010000;
+        const uint openExisting = 3;
+        using var handle = CreateFileW(path, readAndDelete, FileShare.Read, IntPtr.Zero, openExisting, 0, IntPtr.Zero);
+        if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        using var file = new FileStream(handle, FileAccess.Read);
+        var hash = await System.Security.Cryptography.MD5.HashDataAsync(file, ct);
+        if (!string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase)) return null;
+
+        var destination = Path.GetFullPath(PrepareDestination(pairId, relativePath));
+        // FILE_RENAME_INFO starts with flags, an aligned null root handle and a DWORD byte count.
+        var name = System.Text.Encoding.Unicode.GetBytes(destination);
+        int lengthOffset = 2 * IntPtr.Size;
+        var info = new byte[lengthOffset + sizeof(int) + name.Length + sizeof(char)];
+        BitConverter.GetBytes(name.Length).CopyTo(info, lengthOffset);
+        name.CopyTo(info, lengthOffset + sizeof(int));
+        ct.ThrowIfCancellationRequested();
+        suppress();
+        const int fileRenameInfo = 3;
+        if (!SetFileInformationByHandle(handle, fileRenameInfo, info, info.Length))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return destination;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle file, int type, byte[] info, int size);
+
+    private string PrepareDestination(string pairId, string relativePath)
+    {
         var timestamp   = DateTime.UtcNow.ToString("yyyy-MM-ddTHH-mm-ssZ");
         var trashFolder = Path.Combine(_trashRoot, pairId, timestamp);
         var trashPath   = Path.Combine(trashFolder, relativePath.Replace('/', Path.DirectorySeparatorChar));
 
         PathHelper.EnsureDirectory(Path.GetDirectoryName(trashPath)!);
-
-        if (!File.Exists(localAbsolutePath))
-        {
-            _logger.LogWarning("LocalTrashManager: file no longer exists at {Path} — nothing to trash.", localAbsolutePath);
-            return trashPath;
-        }
 
         // Guard against collision (two deletions of the same relative path in the same second)
         if (File.Exists(trashPath))
@@ -58,8 +98,6 @@ public sealed class LocalTrashManager
                 trashPath = $"{noExt}.{counter++}{ext}";
         }
 
-        File.Move(localAbsolutePath, trashPath, overwrite: false);
-        _logger.LogInformation("Moved '{Source}' to trash at '{Dest}'", localAbsolutePath, trashPath);
         return trashPath;
     }
 

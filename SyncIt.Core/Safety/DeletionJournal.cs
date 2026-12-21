@@ -58,6 +58,10 @@ public sealed class DeletionJournal : IDisposable
                 grace_cycles   INTEGER NOT NULL DEFAULT 0
             ) STRICT;
 
+            CREATE TABLE IF NOT EXISTS deletion_scopes (
+                pair_id TEXT PRIMARY KEY, scope TEXT NOT NULL
+            ) STRICT;
+
             CREATE TABLE IF NOT EXISTS deletion_approvals (
                 id TEXT PRIMARY KEY REFERENCES deletion_records(id) ON DELETE CASCADE
             ) STRICT;
@@ -74,6 +78,33 @@ public sealed class DeletionJournal : IDisposable
             """;
         await cmd.ExecuteNonQueryAsync(ct);
         _logger.LogDebug("DeletionJournal initialized.");
+    }
+
+    // A review is valid only for the same local root and Drive identity, including after offline edits.
+    public async Task BindScopeAsync(SyncPair pair, CancellationToken ct = default)
+    {
+        var scope = System.Text.Json.JsonSerializer.Serialize(new {
+            Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(PathHelper.Expand(pair.LocalPath))).ToUpperInvariant(),
+            pair.AccountId, pair.SharedDriveId, pair.RemoteFolderId
+        });
+        await using var conn = await OpenAsync(ct);
+        using var tx = conn.BeginTransaction();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE deletion_records SET status=@cancelled
+            WHERE sync_pair_id=@pair AND status IN (@pending,@frozen)
+              AND EXISTS (SELECT 1 FROM deletion_scopes WHERE pair_id=@pair AND scope<>@scope);
+            INSERT INTO deletion_scopes(pair_id,scope) VALUES(@pair,@scope)
+            ON CONFLICT(pair_id) DO UPDATE SET scope=excluded.scope;
+            """;
+        cmd.Parameters.AddWithValue("@scope", scope);
+        cmd.Parameters.AddWithValue("@pair", pair.Id);
+        cmd.Parameters.AddWithValue("@cancelled", (int)DeletionStatus.Cancelled);
+        cmd.Parameters.AddWithValue("@pending", (int)DeletionStatus.Pending);
+        cmd.Parameters.AddWithValue("@frozen", (int)DeletionStatus.Frozen);
+        await cmd.ExecuteNonQueryAsync(ct);
+        tx.Commit();
     }
 
     public async Task<int> RecordFailureAsync(string id, CancellationToken ct)

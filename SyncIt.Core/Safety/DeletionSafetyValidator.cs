@@ -54,10 +54,9 @@ public sealed class DeletionSafetyValidator
         foreach (var del in pendingDeletions)
         {
             var baseline = await _store.GetRecordAsync(pair.Id, del.Side, del.RelativePath);
-            if (baseline is not null && !baseline.IsDeleted)
+            if (baseline is { IsDeleted: false } && baseline.MimeType != "application/vnd.google-apps.folder" &&
+                del.TriggerReason != "FolderDeletedLocally")
                 withBaseline.Add(del);
-            else if (del.TriggerReason == "FolderDeletedLocally" && del.Side == SyncSide.Remote && !string.IsNullOrEmpty(del.DriveFileId))
-                withBaseline.Add(del); // folders have no baseline row; the engine verified every file inside was synced
             else
             {
                 _logger.LogWarning(

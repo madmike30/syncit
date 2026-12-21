@@ -39,7 +39,7 @@ The sync root is always Google Drive root (`"root"` alias). Users select which D
 
 ### Deletion safety pipeline (3 layers)
 1. **Baseline validation** — only delete files with known sync history
-2. **Threshold freeze** — freeze above the configured count limit, at least three items affecting 20% of the baseline, offline missing paths or local folder deletes. Only reviewed IDs can be approved
+2. **Threshold freeze** — freeze above the configured count limit, at least three items affecting 20% of the baseline, or missing startup files. Keep Drive folders even when removed locally. Only reviewed IDs can be approved
 3. **Grace period** — deletions wait 2 poll cycles (~60s) before executing; soft-delete to Drive Trash / local `.syncit-trash`
 
 ### Echo detection
@@ -197,7 +197,7 @@ Run each test sequentially, waiting ~35s between tests for a full poll cycle. Ve
 | 5 | **Rename file** | `mv <syncfolder>/test-file.txt <syncfolder>/renamed.txt` | `Uploaded: renamed.txt` + `Trashed Drive file` (old) |
 | 6 | **Rename folder** | `mv <syncfolder>/test-folder <syncfolder>/folder-renamed` | `Folder renamed: 'test-folder' → 'folder-renamed'` |
 | 7 | **Delete file** | `rm <syncfolder>/renamed.txt` | `Deletion queued` → (wait 2 cycles) → `Executed deletion` + `Trashed Drive file` |
-| 8 | **Delete folder** | `rm -rf <syncfolder>/folder-renamed` | Delete events for folder contents |
+| 8 | **Delete folder** | `rm -rf <syncfolder>/folder-renamed` | Keep the Drive folder and check child files separately |
 
 ### Verification
 - **Logs**: `tail -100 %APPDATA%\SyncIt\logs\syncit-<date>.log` — check for errors, successful operations

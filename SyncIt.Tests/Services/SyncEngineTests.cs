@@ -163,7 +163,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task MissingTrackedFolder_IsHeldAndCanBeRestoredEmpty()
+    public async Task MissingTrackedFolder_IsKeptAndLegacyReviewCanRestoreItEmpty()
     {
         using var root = new TempDirectory();
         _pair.LocalPath = root.Path;
@@ -185,7 +185,9 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(1);
         using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await _engine.StartAsync(_pair, ct.Token);
-        review!.TriggerReason.Should().Be("MissingAtStartup");
+        review.Should().BeNull();
+        review = new DeletionRecord { SyncPairId = _pair.Id, Side = SyncSide.Remote,
+            RelativePath = "empty", DriveFileId = "folder", TriggerReason = "MissingAtStartup" };
         await _engine.RestoreMissingAsync(review, ct.Token);
         Directory.Exists(Path.Combine(root.Path, "empty")).Should().BeTrue();
         // Restoring a child first creates its parent directory.
