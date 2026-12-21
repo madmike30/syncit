@@ -17,6 +17,24 @@ namespace SyncIt.Core.Services;
 internal static class DriveWriteGuard
 {
     private sealed class HeldException : Exception;
+
+    // Google can send multiple requests inside a single Polly attempt:
+    // authentication retries, service retries and resumable media chunks.
+    internal sealed class Interceptor : Google.Apis.Http.IHttpExecuteInterceptor
+    {
+        public Task InterceptAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head) Check();
+            return Task.CompletedTask;
+        }
+    }
+
+    internal static void CheckUpload(IUploadProgress progress)
+    {
+        if (progress.Exception?.GetBaseException() is HeldException) throw new HeldException();
+    }
+
     private static readonly AsyncLocal<Func<bool>?> Blocked = new();
 
     public static void Check()
@@ -33,7 +51,7 @@ internal static class DriveWriteGuard
             Check();
             return await write();
         }
-        catch (HeldException) { return null; }
+        catch (Exception ex) when (ex.GetBaseException() is HeldException) { return null; }
         finally { Blocked.Value = previous; }
     }
 }
@@ -73,15 +91,21 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
 
     /// <param name="sharedDriveId">When set, this instance works inside that shared drive (listing, changes).</param>
     public GoogleDriveService(UserCredential credential, ILogger<GoogleDriveService> logger, SyncConfig? config, string? sharedDriveId)
+        : this(logger, new DriveService(new BaseClientService.Initializer
+        {
+            HttpClientInitializer = credential,
+            ApplicationName = "SyncIt",
+        }), config, sharedDriveId)
+    {
+    }
+
+    internal GoogleDriveService(ILogger<GoogleDriveService> logger, DriveService drive, SyncConfig? config, string? sharedDriveId)
     {
         SharedDriveId = string.IsNullOrWhiteSpace(sharedDriveId) ? null : sharedDriveId;
         _logger = logger;
         _config = config;
-        _drive  = new DriveService(new BaseClientService.Initializer
-        {
-            HttpClientInitializer = credential,
-            ApplicationName       = "SyncIt",
-        });
+        _drive = drive;
+        _drive.HttpClient.MessageHandler.AddExecuteInterceptor(new DriveWriteGuard.Interceptor());
         _retryPolicy         = RetryHelper.CreateDrivePolicy(logger, config?.MetadataRetryPolicy, MetadataAttemptTimeout);
         _uploadRetryPolicy   = RetryHelper.CreateDrivePolicy(logger, config?.UploadRetryPolicy);
         _downloadRetryPolicy = RetryHelper.CreateDrivePolicy(logger, config?.DownloadRetryPolicy);
@@ -365,6 +389,7 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
 
                 DriveWriteGuard.Check();
                 var uploadProgress = await request.UploadAsync(ct);
+                DriveWriteGuard.CheckUpload(uploadProgress);
                 if (uploadProgress.Status != UploadStatus.Completed)
                     throw new IOException($"Upload failed: {uploadProgress.Status} — {uploadProgress.Exception?.Message}");
 
@@ -399,6 +424,7 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
 
                 DriveWriteGuard.Check();
                 var uploadProgress = await request.UploadAsync(ct);
+                DriveWriteGuard.CheckUpload(uploadProgress);
                 if (uploadProgress.Status != UploadStatus.Completed)
                     throw new IOException($"Update upload failed: {uploadProgress.Status} — {uploadProgress.Exception?.Message}");
 

@@ -430,6 +430,43 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    private sealed class RetryFactory(HttpMessageHandler handler) : Google.Apis.Http.HttpClientFactory
+    {
+        protected override HttpMessageHandler CreateHandler(Google.Apis.Http.CreateHttpClientArgs args) => handler;
+    }
+
+    private sealed class RetryHandler : HttpMessageHandler
+    {
+        public int Sends { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get)
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    { Content = new StringContent("""{"files":[]}""", System.Text.Encoding.UTF8, "application/json") });
+            Sends++;
+            return Task.FromResult(Sends == 1
+                ? new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable)
+                : new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    { Content = new StringContent("""{"id":"made","name":"folder"}""", System.Text.Encoding.UTF8, "application/json") });
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DriveWriteGuard_ChecksSdkRetries(bool heldAfterFirstSend)
+    {
+        var handler = new RetryHandler();
+        using var drive = new GoogleDriveService(NullLogger<GoogleDriveService>.Instance,
+            new Google.Apis.Drive.v3.DriveService(new Google.Apis.Services.BaseClientService.Initializer
+                { ApplicationName = "SyncIt.Tests", HttpClientFactory = new RetryFactory(handler) }), null, null);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var result = await DriveWriteGuard.RunAsync(() => heldAfterFirstSend && handler.Sends > 0,
+            () => drive.EnsureFolderPathAsync("root-id", "folder", timeout.Token));
+        result.Should().Be(heldAfterFirstSend ? null : "made");
+        handler.Sends.Should().Be(heldAfterFirstSend ? 1 : 2);
+    }
+
     [Fact]
     public async Task DriveWriteGuard_RespectsPairHoldAfterLookupWithoutAffectingAnotherPair()
     {
