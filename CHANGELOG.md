@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Retain retries for content-only matches and journal verified Drive removals before advancing an expired cursor.
 - Hold a reused Drive name for review when its ID no longer matches. Remember synced empty folders separately from new local folders.
 - Do not recreate retained files or their parent folders on Drive after a cloud move and a lost change cursor.
 - Preserve tracked Drive removals across interrupted scans, allow explicit backup restores and ignore excluded history in empty-root checks.

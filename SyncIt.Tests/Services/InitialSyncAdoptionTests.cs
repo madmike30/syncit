@@ -97,6 +97,68 @@ public sealed class InitialSyncAdoptionTests
         (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "notes.txt"))!.DriveFileId.Should().Be("notes");
     }
 
+    [Theory]
+    [InlineData(true, "DeletedRemotely")]
+    [InlineData(null, "RemovedFromDriveView")]
+    [InlineData(false, null)]
+    public async Task ExpiredCursor_ChecksMissingIdsBeforeCommitting(bool? trashed, string? reason)
+    {
+        using var root = new TempDirectory();
+        var path = Path.Combine(root.Path, "kept.txt");
+        await File.WriteAllTextAsync(path, "old");
+        var h = await CreateAsync(root.Path);
+        foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
+            await h.Store.UpsertRecordAsync(new FileRecord { Side = side, SyncPairId = h.Pair.Id,
+                RelativePath = "kept.txt", DriveFileId = "id", ContentHash = Md5("old") });
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Google.GoogleApiException("drive", "expired") { HttpStatusCode = System.Net.HttpStatusCode.Gone });
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(trashed.HasValue ? new DriveFile { Id = "id", Trashed = trashed } : null);
+        h.Deletions.Setup(d => d.SubmitAsync(h.Pair, It.IsAny<IReadOnlyList<DeletionRecord>>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("before");
+                return true;
+            });
+        await h.Engine.TriggerSyncAsync(default);
+        h.Deletions.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(rows =>
+            rows.Count == 1 && rows[0].Side == SyncSide.Local && rows[0].DriveFileId == "id" &&
+            rows[0].TriggerReason == reason), It.IsAny<CancellationToken>()), reason == null ? Times.Never() : Times.Once());
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("token-1");
+        File.ReadAllText(path).Should().Be("old");
+        VerifyNoTransfers(h.Drive);
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task ContentOnlyUpdate_RetriesByIdOnEmptyPollWithoutReplacingLocalFile()
+    {
+        using var root = new TempDirectory();
+        var path = Path.Combine(root.Path, "local.txt");
+        await File.WriteAllTextAsync(path, "old");
+        var original = new DriveFile { Id = "id", Name = "local.txt", MimeType = "text/plain", Md5Checksum = Md5("old"), HeadRevisionId = "one" };
+        var h = await CreateAsync(root.Path, (original, original.Name));
+        await h.Engine.StartAsync(h.Pair, default);
+        var update = new DriveFile { Id = "id", Name = original.Name, MimeType = "text/plain", Md5Checksum = Md5("new"), HeadRevisionId = "two" };
+        h.Drive.Setup(d => d.ListChangesAsync("token-1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Google.Apis.Drive.v3.Data.Change>)[new() { FileId = "id", File = update }], "next"));
+        h.Drive.Setup(d => d.ListChangesAsync("next", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Google.Apis.Drive.v3.Data.Change>)[], "after"));
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(original.Name);
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(update);
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.Write("new"u8)).Returns(Task.CompletedTask);
+        await h.Engine.TriggerSyncAsync(default);
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination && x.DriveId == "id");
+        await h.Engine.TriggerSyncAsync(default);
+        h.Drive.Verify(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        File.ReadAllText(path).Should().Be("old");
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("after");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task ExistingFileWithSameContent_IsAdoptedIntoBaseline()
     {

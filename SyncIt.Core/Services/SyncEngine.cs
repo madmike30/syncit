@@ -713,12 +713,14 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Local) > 0)
                     await ReconcileLocalChangesAsync(pair, ct, reviewOnly: true);
                 if (_deletionCoordinator.FrozenCount > 0) return false;
-                await InitialSyncAsync(pair, ct);
+                var listedIds = new HashSet<string>(StringComparer.Ordinal);
+                await InitialSyncAsync(pair, ct, listedIds);
                 if (_deletionCoordinator.FrozenCount > 0 || initialInterruptions != Interlocked.Read(ref _interruptedTransfers))
                 {
                     _metrics.EndCycle();
                     return false;
                 }
+                await JournalMissingDriveItemsAsync(pair, listedIds, ct);
                 await _stateStore.SavePageTokenAsync(pair.Id, freshToken);
                 LogActivity(ActivityType.Info, "", details: "Full rescan after Drive change history expired");
                 await _stateStore.SetLastSyncTimeAsync(pair.Id, DateTime.UtcNow);
@@ -858,12 +860,48 @@ public sealed partial class SyncEngine : ISyncEngine
         });
     }
 
-    private async Task InitialSyncAsync(SyncPair pair, CancellationToken ct)
+    // An expired cursor loses both explicit trash events and loss-of-access
+    // notifications. Absence from a listing alone never authorizes local trash.
+    private async Task JournalMissingDriveItemsAsync(SyncPair pair, HashSet<string> listedIds, CancellationToken ct)
+    {
+        if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair) ||
+            await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Remote) == 0) return;
+        var candidates = new List<FileRecord>();
+        await foreach (var record in _stateStore.StreamRecordsAsync(pair.Id, SyncSide.Remote, ct))
+        {
+            if (record.IsDeleted || record.DriveFileId is not { } id || listedIds.Contains(id) ||
+                record.MimeType == "application/vnd.google-apps.folder" || ExportedFiles.IsExportOf(record) ||
+                !_globFilter.IsIncluded(record.RelativePath, pair) ||
+                !IOFile.Exists(PathHelper.ToAbsolute(pair.LocalPath, record.RelativePath))) continue;
+            candidates.Add(record);
+        }
+
+        var removals = new List<DeletionRecord>();
+        foreach (var record in candidates)
+        {
+            var id = record.DriveFileId!;
+            if (await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, record.RelativePath) is not { IsDeleted: false }) continue;
+            var live = await _driveService.GetFileAsync(id, ct);
+            if (live != null && (live.Id != id || live.Trashed != true)) continue;
+            removals.Add(new DeletionRecord
+            {
+                SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = record.RelativePath,
+                DriveFileId = id, SizeBytes = record.SizeBytes, ModifiedUtc = record.ModifiedUtc,
+                TriggerReason = live is null ? "RemovedFromDriveView" : "DeletedRemotely"
+            });
+        }
+        if (removals.Count > 0) await _deletionCoordinator.SubmitAsync(pair, removals, ct);
+    }
+
+    private async Task InitialSyncAsync(SyncPair pair, CancellationToken ct, HashSet<string>? listedIds = null)
     {
         _logger.LogInformation("Running initial sync for pair '{Id}'...", pair.Id);
         const int maxConcurrency = 8;
 
         var remoteFiles = await ScanRemoteAsync(pair, pair.SelectedSubfolders, ct);
+        if (listedIds != null)
+            foreach (var item in remoteFiles.Values)
+                if (item.Id is { } id) listedIds.Add(id);
         var remoteNames = new HashSet<string>(remoteFiles.Keys, PathKey.Comparer);
         _logger.LogInformation("Initial sync: found {Remote} remote files for pair '{Id}'.", remoteFiles.Count, pair.Id);
 
@@ -2272,9 +2310,11 @@ public sealed partial class SyncEngine : ISyncEngine
         {
             TransferTracker.Fail(pair.Id, relativePath, "Download destination changed.");
             await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
-            if (previous?.LocalIdentity != null && file.Id != null)
+            // Equal bytes do not grant replacement rights. Retain the live ID
+            // across restarts and retry like an occupied first download.
+            if (previous != null && file.Id != null)
                 await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, relativePath,
-                    ConflictHash: conflictLocal?.ContentHash), ct);
+                    ConflictHash: conflictLocal?.ContentHash, NewDestination: previous.LocalIdentity is null), ct);
             if (conflictCopy) return false; // The caller knows whether this conflict can be retried.
             if (!string.IsNullOrEmpty(exportMime))
                 await ReportOccupiedExportAsync(pair, relativePath);

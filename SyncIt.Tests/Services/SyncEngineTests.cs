@@ -284,7 +284,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
                 RelativePath = "kept.txt", DriveFileId = "original" }));
         var scan = typeof(SyncEngine).GetMethod("InitialSyncAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None, null])!;
         _mockDrive.Verify(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()), Times.Once);
         _mockDrive.VerifyNoOtherCalls();
         _mockStateStore.Invocations.Should().Contain(call => call.Method.Name == nameof(IFileStateStore.DeferDownloadAsync));
@@ -307,14 +307,14 @@ public sealed class SyncEngineTests : IAsyncLifetime
             .Callback<FileRecord>(r => marker = r).Returns(Task.CompletedTask);
         var scan = typeof(SyncEngine).GetMethod("InitialSyncAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None, null])!;
         marker!.RelativePath.Should().Be("old");
         marker.MimeType.Should().Be(folder.MimeType);
         _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, SyncSide.Remote)).ReturnsAsync(1);
         _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Remote, It.IsAny<CancellationToken>()))
             .Returns(StreamRecords(marker));
         Directory.CreateDirectory(Path.Combine(root.Path, "new"));
-        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None, null])!;
         _mockDrive.Verify(d => d.EnsureFolderPathAsync(_pair.RemoteFolderId, "old", It.IsAny<CancellationToken>()), Times.Never);
         _mockDrive.Verify(d => d.EnsureFolderPathAsync(_pair.RemoteFolderId, "new", It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -338,7 +338,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
                 RelativePath = "prior/known.txt", DriveFileId = side == SyncSide.Remote ? "original" : null }));
         var scan = typeof(SyncEngine).GetMethod("InitialSyncAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None, null])!;
         _mockDrive.Invocations.Should().NotContain(call =>
             call.Method.Name.Contains("Upload") || call.Method.Name == nameof(IGoogleDriveService.EnsureFolderPathAsync));
     }
