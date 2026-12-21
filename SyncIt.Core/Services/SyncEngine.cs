@@ -1628,15 +1628,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 await ReportCollisionAsync(pair, relativePath, "Rename skipped. The original local file could not be verified. Review both copies.");
                 return;
             }
-            await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, byId.RelativePath);
-            await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Local, byId.RelativePath);
-            byId.RelativePath = relativePath;
-            if (oldLocal is not null)
-            {
-                oldLocal.RelativePath = relativePath;
-                await _stateStore.SaveTransferAsync(byId, oldLocal);
-            }
-            else await _stateStore.UpsertRecordAsync(byId);
+            await _stateStore.RenameCaseAsync(pair.Id, byId.RelativePath, relativePath, file.Id, ct);
             LogActivity(ActivityType.Renamed, relativePath, details: $"Renamed from {byId.RelativePath}");
             _logger.LogInformation("Remote case-only rename: '{Old}' → '{New}'", byId.RelativePath, relativePath);
         }
@@ -2462,18 +2454,21 @@ public sealed partial class SyncEngine : ISyncEngine
         CancellationToken ct)
     {
         if (await IsBlockedMoveAsync(pair, relativePath, remoteFile.Id, ct)) return;
+        // Windows resolves both spellings to one file, SQLite does not.
+        // Follow the stable ID through the verified rename path before any
+        // content-only adoption can create a second, unowned baseline.
+        if (remoteFile.Id != null &&
+            await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, remoteFile.Id) is { IsDeleted: false } priorName &&
+            PathKey.IsCaseOnlyChange(priorName.RelativePath, relativePath))
+        {
+            await HandleRemoteChangeAsync(remoteFile, relativePath, pair, ct);
+            return;
+        }
         // A restart or full rescan must not give an unrelated local file to a Workspace
         // document. Only a successful export establishes ownership. Preserve existing history.
         if (GoogleDocExportMap.TryGetExport(remoteFile.MimeType, pair, out _, out _))
         {
             if (!pair.ExportGoogleDocs || !SyncModePolicy.AllowsDownload(pair)) return;
-            if (remoteFile.Id != null &&
-                await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, remoteFile.Id) is { IsDeleted: false } priorExport &&
-                PathKey.IsCaseOnlyChange(priorExport.RelativePath, relativePath))
-            {
-                await HandleRemoteChangeAsync(remoteFile, relativePath, pair, ct);
-                return;
-            }
             var known = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath);
             if (known is null || known.IsDeleted || known.DriveFileId != remoteFile.Id ||
                 !await IsUnchangedExportAsync(pair, relativePath, localAbsPath, remoteFile.Id, ct))

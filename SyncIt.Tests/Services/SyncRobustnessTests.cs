@@ -239,6 +239,46 @@ public sealed class SyncRobustnessTests
     }
 
     [Fact]
+    public async Task ExpiredInventory_CaseRenameRetainsIdentityAndAcceptsNextEdit()
+    {
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "notes.txt");
+        await File.WriteAllTextAsync(path, "hello");
+        var identity = VerifiedFileMove.ReadIdentity(path);
+        var renamed = new DriveFile { Id = "drv-1", Name = "Notes.txt", MimeType = "text/plain",
+            Md5Checksum = Md5("hello"), HeadRevisionId = "rev-1" };
+        var h = await CreateAsync(temp.Path, s => SeedSyncedFileAsync(s, "test0001", temp.Path,
+            "notes.txt", "drv-1", "hello"), (renamed, renamed.Name));
+        h.Drive.SetupSequence(d => d.GetStartPageTokenAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync("token-1").ReturnsAsync("fresh");
+        h.Drive.Setup(d => d.ListChangesAsync("token-1", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Google.GoogleApiException("drive", "Expired") { HttpStatusCode = System.Net.HttpStatusCode.Gone });
+        var edit = new DriveFile { Id = renamed.Id, Name = renamed.Name, MimeType = "text/plain",
+            Md5Checksum = Md5("updated"), HeadRevisionId = "rev-2" };
+        h.Drive.Setup(d => d.ListChangesAsync("fresh", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Change>)[new() { FileId = edit.Id, File = edit }], "done"));
+        h.Drive.Setup(d => d.GetRelativePathAsync(edit.Id, h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(edit.Name);
+        h.Drive.Setup(d => d.DownloadFileAsync(edit.Id, It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.Write("updated"u8))
+            .Returns(Task.CompletedTask);
+        await h.Engine.StartAsync(h.Pair, default);
+        await h.Engine.TriggerSyncAsync(default);
+        foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
+        {
+            (await h.Store.CountRecordsAsync(h.Pair.Id, side)).Should().Be(1);
+            (await h.Store.GetRecordAsync(h.Pair.Id, side, "notes.txt")).Should().BeNull();
+        }
+        (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Local, renamed.Name))!.LocalIdentity.Should().Be(identity);
+        await h.Engine.TriggerSyncAsync(default);
+        File.ReadAllText(Path.Combine(temp.Path, edit.Name)).Should().Be("updated");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("done");
+        VerifyNoUploads(h.Drive);
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
     public async Task RemoteCaseOnlyRename_RenamesLocalFile_WithoutDownloading()
     {
         using var temp = new TempDirectory();

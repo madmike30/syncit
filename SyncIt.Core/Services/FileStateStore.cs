@@ -221,6 +221,33 @@ public sealed class FileStateStore : IFileStateStore
         tx.Commit();
     }
 
+    // A single SQLite transaction preserves both sides and their identities
+    // across a case-only change, including a restart after the Windows move.
+    public async Task RenameCaseAsync(string pairId, string oldPath, string path, string driveId, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync();
+        using var tx = conn.BeginTransaction();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE file_records SET relative_path=@new
+            WHERE sync_pair_id=@pair AND relative_path=@old AND side=@remote AND drive_file_id=@id AND is_deleted=0;
+            """;
+        cmd.Parameters.AddWithValue("@pair", pairId);
+        cmd.Parameters.AddWithValue("@old", oldPath);
+        cmd.Parameters.AddWithValue("@new", path);
+        cmd.Parameters.AddWithValue("@remote", (int)SyncSide.Remote);
+        cmd.Parameters.AddWithValue("@id", driveId);
+        if (await cmd.ExecuteNonQueryAsync(ct) != 1) throw new IOException("Drive identity changed during rename.");
+        cmd.CommandText = """
+            UPDATE file_records SET relative_path=@new WHERE sync_pair_id=@pair AND relative_path=@old AND side=@local;
+            UPDATE deferred_downloads SET path=@new WHERE pair=@pair AND drive_id=@id AND path=@old;
+            """;
+        cmd.Parameters.AddWithValue("@local", (int)SyncSide.Local);
+        await cmd.ExecuteNonQueryAsync(ct);
+        tx.Commit();
+    }
+
     // Follow a renamed Drive ID for review only. No Windows file has been
     // moved, so the old identity cannot authorize replacing the new path.
     public async Task<bool> RelocateMissingAsync(string pairId, string oldPath, string path, string driveId, CancellationToken ct)
