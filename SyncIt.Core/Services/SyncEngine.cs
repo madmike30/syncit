@@ -846,6 +846,18 @@ public sealed partial class SyncEngine : ISyncEngine
     // Initial sync
     // -------------------------------------------------------------------------
 
+    // A folder marker is path history only. It never authorizes a file
+    // operation or competes with the Drive ID of a moved item.
+    private async Task RememberFolderAsync(SyncPair pair, string path)
+    {
+        if (await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, path) is { IsDeleted: false }) return;
+        await _stateStore.UpsertRecordAsync(new FileRecord
+        {
+            SyncPairId = pair.Id, Side = SyncSide.Remote, RelativePath = path,
+            MimeType = "application/vnd.google-apps.folder", ModifiedUtc = DateTime.UtcNow
+        });
+    }
+
     private async Task InitialSyncAsync(SyncPair pair, CancellationToken ct)
     {
         _logger.LogInformation("Running initial sync for pair '{Id}'...", pair.Id);
@@ -860,13 +872,23 @@ public sealed partial class SyncEngine : ISyncEngine
         // trash or a move. Preserve their IDs for change processing.
         var tracked = new HashSet<string>(PathKey.Comparer);
         var previousPaths = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Remote) > 0)
+        // Old local copies retained after a cloud move may have no remote
+        // row. Their parent directories are not new local folders either.
+        foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
         {
-            await foreach (var record in _stateStore.StreamRecordsAsync(pair.Id, SyncSide.Remote, ct))
+            if (await _stateStore.CountRecordsAsync(pair.Id, side) == 0) continue;
+            await foreach (var record in _stateStore.StreamRecordsAsync(pair.Id, side, ct))
             {
                 if (record.IsDeleted) continue;
-                tracked.Add(record.RelativePath);
-                if (record.DriveFileId is { } id) previousPaths[id] = record.RelativePath;
+                if (side == SyncSide.Remote && record.DriveFileId is { } id)
+                    previousPaths[id] = record.RelativePath;
+                var path = record.RelativePath;
+                while (tracked.Add(path))
+                {
+                    var slash = path.LastIndexOf('/');
+                    if (slash < 0) break;
+                    path = path[..slash];
+                }
             }
         }
 
@@ -883,7 +905,22 @@ public sealed partial class SyncEngine : ISyncEngine
             localFiles.Add(rel);
 
             if (remoteNames.TryGetValue(rel, out var drivePath))
-                toBothExist.Add((absPath, drivePath, remoteFiles[drivePath]));
+            {
+                var file = remoteFiles[drivePath];
+                // Snapshot both sides before parallel moves can remove old rows.
+                // A retained path and a new Drive ID are unrelated even when
+                // one side would win under the configured conflict policy.
+                if (tracked.Contains(rel) && (file.Id is null ||
+                    !previousPaths.TryGetValue(file.Id, out var original) || !PathKey.Comparer.Equals(original, rel)))
+                {
+                    if (file.Id is not null)
+                        await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, drivePath, NewDestination: true), ct);
+                    await ReportCollisionAsync(pair, drivePath,
+                        "Another Drive item uses a tracked local name. Review both copies and rename the Drive item to retry.");
+                    continue;
+                }
+                toBothExist.Add((absPath, drivePath, file));
+            }
             else if (!tracked.Contains(rel))
                 toUpload.Add((absPath, rel));
         }
@@ -906,9 +943,15 @@ public sealed partial class SyncEngine : ISyncEngine
             localFiles.Add(rel);
 
             if (TransferBlocked()) return;
-            if (!remoteFiles.ContainsKey(rel) && !tracked.Contains(rel))
+            if (remoteFiles.TryGetValue(rel, out var existing))
+            {
+                if (existing.MimeType == "application/vnd.google-apps.folder")
+                    await RememberFolderAsync(pair, rel);
+            }
+            else if (!tracked.Contains(rel))
             {
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, rel.Replace('/', Path.DirectorySeparatorChar), ct);
+                await RememberFolderAsync(pair, rel);
                 LogActivity(ActivityType.FolderCreated, rel, details: "Folder synced to Drive");
                 _logger.LogInformation("Folder created on Drive: {Path}", rel);
             }
@@ -1174,6 +1217,7 @@ public sealed partial class SyncEngine : ISyncEngine
                     : pair.RemoteFolderId;
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, ev.RelativePath.Replace('/', Path.DirectorySeparatorChar), ct);
                 await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
+                await RememberFolderAsync(pair, ev.RelativePath);
                 LogActivity(ActivityType.FolderCreated, ev.RelativePath);
                 _logger.LogInformation("Folder created: {Path}", ev.RelativePath);
             }
@@ -1182,6 +1226,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 // Folder rename: create new folder path on Drive
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, ev.RelativePath.Replace('/', Path.DirectorySeparatorChar), ct);
                 await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
+                await RememberFolderAsync(pair, ev.RelativePath);
                 LogActivity(ActivityType.Renamed, ev.RelativePath, details: $"Folder renamed from {ev.OldRelativePath}");
                 _logger.LogInformation("Folder renamed: '{Old}' → '{New}'", ev.OldRelativePath, ev.RelativePath);
 
@@ -2043,6 +2088,7 @@ public sealed partial class SyncEngine : ISyncEngine
         {
             var folderLocalPath = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
             using var folder = PinnedDirectory.Open(folderLocalPath);
+            await RememberFolderAsync(pair, relativePath);
             await SetOverlayAsync(relativePath, OverlaySyncState.Synced, ct);
             LogActivity(ActivityType.FolderCreated, relativePath, details: "Remote folder synced locally");
             return true;

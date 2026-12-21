@@ -264,24 +264,83 @@ public sealed class SyncEngineTests : IAsyncLifetime
         await ct.CancelAsync();
     }
 
-    [Fact]
-    public async Task ResumedInventory_DoesNotRecreateTrackedFileMissingFromDrive()
+    [Theory]
+    [InlineData(SyncSide.Local)]
+    [InlineData(SyncSide.Remote)]
+    public async Task Rescan_PreferLocalCannotClaimUnrelatedDriveItem(SyncSide side)
     {
         using var root = new TempDirectory();
         _pair.LocalPath = root.Path;
         _pair.SelectedSubfolders.Clear();
-        File.WriteAllText(Path.Combine(root.Path, "known.txt"), "known");
+        _pair.ConflictPolicy.Resolution = ConflictResolution.PreferLocal;
+        File.WriteAllText(Path.Combine(root.Path, "kept.txt"), "preserved");
         _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        var other = new Google.Apis.Drive.v3.Data.File { Id = "other", Name = "kept.txt", MimeType = "text/plain", Md5Checksum = "different" };
         _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
-            .Returns(ListFilesWithPaths());
-        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, SyncSide.Remote)).ReturnsAsync(1);
-        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Remote, It.IsAny<CancellationToken>()))
-            .Returns(StreamRecords(new FileRecord { SyncPairId = _pair.Id, Side = SyncSide.Remote,
-                RelativePath = "known.txt", DriveFileId = "original" }));
+            .Returns(ListFilesWithPaths((other, "kept.txt")));
+        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, side)).ReturnsAsync(1);
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, side, It.IsAny<CancellationToken>()))
+            .Returns(StreamRecords(new FileRecord { SyncPairId = _pair.Id, Side = side,
+                RelativePath = "kept.txt", DriveFileId = "original" }));
         var scan = typeof(SyncEngine).GetMethod("InitialSyncAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
-        _mockDrive.Invocations.Should().NotContain(call => call.Method.Name.Contains("Upload"));
+        _mockDrive.Verify(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()), Times.Once);
+        _mockDrive.VerifyNoOtherCalls();
+        _mockStateStore.Invocations.Should().Contain(call => call.Method.Name == nameof(IFileStateStore.DeferDownloadAsync));
+        File.ReadAllText(Path.Combine(root.Path, "kept.txt")).Should().Be("preserved");
+    }
+
+    [Fact]
+    public async Task Rescan_DistinguishesOldEmptyFolderFromNewLocalFolder()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.SelectedSubfolders.Clear();
+        Directory.CreateDirectory(Path.Combine(root.Path, "old"));
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        var folder = new Google.Apis.Drive.v3.Data.File { Id = "dir", Name = "old", MimeType = "application/vnd.google-apps.folder" };
+        _mockDrive.SetupSequence(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(ListFilesWithPaths((folder, "old"))).Returns(ListFilesWithPaths());
+        FileRecord? marker = null;
+        _mockStateStore.Setup(s => s.UpsertRecordAsync(It.IsAny<FileRecord>()))
+            .Callback<FileRecord>(r => marker = r).Returns(Task.CompletedTask);
+        var scan = typeof(SyncEngine).GetMethod("InitialSyncAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        marker!.RelativePath.Should().Be("old");
+        marker.MimeType.Should().Be(folder.MimeType);
+        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, SyncSide.Remote)).ReturnsAsync(1);
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Remote, It.IsAny<CancellationToken>()))
+            .Returns(StreamRecords(marker));
+        Directory.CreateDirectory(Path.Combine(root.Path, "new"));
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        _mockDrive.Verify(d => d.EnsureFolderPathAsync(_pair.RemoteFolderId, "old", It.IsAny<CancellationToken>()), Times.Never);
+        _mockDrive.Verify(d => d.EnsureFolderPathAsync(_pair.RemoteFolderId, "new", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(SyncSide.Remote)]
+    [InlineData(SyncSide.Local)]
+    public async Task ResumedInventory_DoesNotRecreateTrackedFileMissingFromDrive(SyncSide side)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.SelectedSubfolders.Clear();
+        Directory.CreateDirectory(Path.Combine(root.Path, "prior"));
+        File.WriteAllText(Path.Combine(root.Path, "prior", "known.txt"), "known");
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(ListFilesWithPaths());
+        _mockStateStore.Setup(s => s.CountRecordsAsync(_pair.Id, side)).ReturnsAsync(1);
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, side, It.IsAny<CancellationToken>()))
+            .Returns(StreamRecords(new FileRecord { SyncPairId = _pair.Id, Side = side,
+                RelativePath = "prior/known.txt", DriveFileId = side == SyncSide.Remote ? "original" : null }));
+        var scan = typeof(SyncEngine).GetMethod("InitialSyncAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)scan.Invoke(_engine, [_pair, CancellationToken.None])!;
+        _mockDrive.Invocations.Should().NotContain(call =>
+            call.Method.Name.Contains("Upload") || call.Method.Name == nameof(IGoogleDriveService.EnsureFolderPathAsync));
     }
 
     [Theory]
