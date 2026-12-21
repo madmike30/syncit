@@ -65,7 +65,11 @@ internal static class VerifiedFileMove
     {
         // FILE_STREAM_INFO: one entry, exactly the unnamed data stream. A short
         // buffer, unsupported filesystem or unreadable stream list is unverified.
-        const int fileStreamInfo = 7;
+        // A second hard link would leave another writable name after isolation.
+        const int fileStandardInfo = 1, fileStreamInfo = 7;
+        var standard = new byte[24];
+        if (!GetFileInformationByHandleEx(handle, fileStandardInfo, standard, standard.Length) ||
+            BitConverter.ToUInt32(standard, 16) != 1) return false;
         var info = new byte[64];
         return GetFileInformationByHandleEx(handle, fileStreamInfo, info, info.Length) &&
             BitConverter.ToUInt32(info, 0) == 0 && BitConverter.ToUInt32(info, 4) == 14 &&
@@ -79,7 +83,7 @@ internal static class VerifiedFileMove
     // A sharing violation or cross-volume destination must never fall back to a path-based move.
     internal static async Task<string?> TryMoveAsync(string path, Func<string> destinationPath,
         string expectedHash, Action<Action> commit, CancellationToken ct, string? expectedIdentity = null,
-        bool requireMainStreamOnly = false)
+        string? protectedPath = null)
     {
         const uint readAndDelete = 0x80000000 | 0x00010000;
         const uint openExisting = 3;
@@ -94,21 +98,55 @@ internal static class VerifiedFileMove
 
         var destination = Path.GetFullPath(destinationPath());
         using var parent = PinnedDirectory.Open(Path.GetDirectoryName(destination)!);
+        using var staging = protectedPath is null ? null : PinnedDirectory.Open(Path.GetDirectoryName(protectedPath)!);
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            commit(() =>
+            {
+                if (protectedPath is null)
+                {
+                    Rename(handle, destination);
+                    return;
+                }
+                // Streams can be opened independently of the unnamed stream. Detach from
+                // the live name first, then inspect this same handle outside retention.
+                if (!HasOnlyMainStream(handle)) throw new UnverifiedFileException();
+                Rename(handle, protectedPath);
+                try
+                {
+                    if (!HasOnlyMainStream(handle)) throw new UnverifiedFileException();
+                    Rename(handle, destination);
+                }
+                catch
+                {
+                    // Neither rollback nor publication can replace another writer's file.
+                    try { Rename(handle, Path.GetFullPath(path)); }
+                    catch (System.ComponentModel.Win32Exception ex)
+                    {
+                        throw new IOException($"Original preserved outside automatic cleanup: {protectedPath}", ex);
+                    }
+                    throw;
+                }
+            });
+        }
+        catch (UnverifiedFileException) { return null; }
+        return destination;
+    }
+
+    private sealed class UnverifiedFileException : IOException;
+
+    private static void Rename(SafeFileHandle handle, string destination)
+    {
         // FILE_RENAME_INFO starts with flags, an aligned null root handle and a DWORD byte count.
         var name = System.Text.Encoding.Unicode.GetBytes(destination);
         int lengthOffset = 2 * IntPtr.Size;
         var info = new byte[lengthOffset + sizeof(int) + name.Length + sizeof(char)];
         BitConverter.GetBytes(name.Length).CopyTo(info, lengthOffset);
         name.CopyTo(info, lengthOffset + sizeof(int));
-        ct.ThrowIfCancellationRequested();
-        if (requireMainStreamOnly && !HasOnlyMainStream(handle)) return null;
-        commit(() =>
-        {
-            const int fileRenameInfo = 3;
-            if (!SetFileInformationByHandle(handle, fileRenameInfo, info, info.Length))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        });
-        return destination;
+        const int fileRenameInfo = 3;
+        if (!SetFileInformationByHandle(handle, fileRenameInfo, info, info.Length))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
     internal static bool MatchesPath(SafeFileHandle handle, string path)

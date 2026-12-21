@@ -47,7 +47,10 @@ public sealed class LocalTrashManager
     internal Task<string?> MoveVerifiedAsync(string pairId, string path, string relativePath,
         string expectedHash, Action<Action> commit, CancellationToken ct, string? expectedIdentity = null,
         bool requireMainStreamOnly = false) =>
-        VerifiedFileMove.TryMoveAsync(path, () => PrepareDestination(pairId, relativePath), expectedHash, commit, ct, expectedIdentity, requireMainStreamOnly);
+        VerifiedFileMove.TryMoveAsync(path, () => PrepareDestination(pairId, relativePath), expectedHash, commit, ct,
+            expectedIdentity, requireMainStreamOnly
+                ? Path.GetFullPath(Path.Combine(_trashRoot, pairId, "Protected", Guid.NewGuid().ToString("N")))
+                : null);
 
     internal bool IsSameVolume(string path) => string.Equals(Path.GetPathRoot(Path.GetFullPath(path)),
         Path.GetPathRoot(Path.GetFullPath(_trashRoot)), StringComparison.OrdinalIgnoreCase);

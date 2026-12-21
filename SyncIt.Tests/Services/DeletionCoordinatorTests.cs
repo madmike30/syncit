@@ -226,6 +226,41 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ProtectedMove_PublicationFailureRestoresSourceWithoutReplacingDestination()
+    {
+        using var root = new TempDirectory();
+        var source = Path.Combine(root.Path, "test.txt");
+        var target = Path.Combine(root.Path, "other.txt");
+        var hold = Path.Combine(root.Path, "Protected", "hold");
+        await File.WriteAllTextAsync(source, "original");
+        await File.WriteAllTextAsync(target, "other");
+        var hash = await HashHelper.ComputeMd5Async(source);
+        await Assert.ThrowsAsync<System.ComponentModel.Win32Exception>(() => VerifiedFileMove.TryMoveAsync(
+            source, () => target, hash, move => move(), CancellationToken.None, protectedPath: hold));
+        File.ReadAllText(source).Should().Be("original");
+        File.ReadAllText(target).Should().Be("other");
+        File.Exists(hold).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task LocalTrash_StreamCreatedDuringCommit_DoesNotExpire()
+    {
+        using var root = new TempDirectory();
+        var path = Path.Combine(root.Path, "test.txt");
+        await File.WriteAllTextAsync(path, "original");
+        var trash = new LocalTrashManager(Path.Combine(root.Path, "trash"), NullLogger<LocalTrashManager>.Instance);
+        var moved = await trash.MoveVerifiedAsync("pair", path, "test.txt", await HashHelper.ComputeMd5Async(path), move =>
+        {
+            using (var stream = new FileStream(path + ":notes", FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                stream.Write("saved"u8);
+            move();
+        }, CancellationToken.None, requireMainStreamOnly: true);
+        moved.Should().BeNull();
+        File.ReadAllText(path + ":notes").Should().Be("saved");
+        File.ReadAllText(path).Should().Be("original");
+    }
+
+    [Fact]
     public async Task LocalTrash_VerifiesAndMovesThroughOneLockedHandle()
     {
         using var root = new TempDirectory();

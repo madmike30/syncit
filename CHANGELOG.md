@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Isolate verified moves outside retention before checking for concurrent named streams. Leave hard-linked files in place. Interrupted holds stay under Protected in local trash.
 - Keep files with additional or unverifiable Windows data streams out of automatic local trash and export rotation.
 - Bind queued local trash moves to the Windows volume and file ID. Cancel stale or unverifiable moves even for identical replacement bytes.
 - Let normal retention prune archived read-only exports while keeping the active export preference intact.
