@@ -123,6 +123,8 @@ public sealed partial class SyncEngine : ISyncEngine
     private int _filesUploaded, _filesDownloaded, _conflictsResolved, _errors;
 
     // Semaphore: max 3 concurrent transfers
+    private volatile bool _stopping;
+    private readonly SemaphoreSlim _cycleLock = new(1, 1);
     private readonly SemaphoreSlim _publicationLock = new(1, 1);
     private readonly SemaphoreSlim _transferSlim = new(3, 3);
 
@@ -362,7 +364,9 @@ public sealed partial class SyncEngine : ISyncEngine
 
     public async Task TriggerSyncAsync(CancellationToken ct)
     {
-        if (_startupWork.IsCompletedSuccessfully && !IsHeld()) await RunSyncCycleAsync(_pair, ct);
+        if (_stopping || !_startupWork.IsCompletedSuccessfully || IsHeld()) return;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _internalCts?.Token ?? default);
+        await RunSyncCycleAsync(_pair, linked.Token);
     }
 
     /// <summary>ID of the pair this engine syncs.</summary>
@@ -638,6 +642,18 @@ public sealed partial class SyncEngine : ISyncEngine
     /// <returns>true when the cycle reached Drive and finished; false when it failed.</returns>
     private async Task<bool> RunSyncCycleAsync(SyncPair pair, CancellationToken ct)
     {
+        // Poll and Sync Now must read, apply and commit Drive pages in order.
+        await _cycleLock.WaitAsync(ct);
+        try
+        {
+            if (_stopping || IsHeld()) return false;
+            return await ApplySyncCycleAsync(pair, ct);
+        }
+        finally { _cycleLock.Release(); }
+    }
+
+    private async Task<bool> ApplySyncCycleAsync(SyncPair pair, CancellationToken ct)
+    {
         SetState(SyncState.Syncing, "Checking for remote changes...");
         _metrics.StartCycle();
 
@@ -789,6 +805,7 @@ public sealed partial class SyncEngine : ISyncEngine
         const int maxConcurrency = 8;
 
         var remoteFiles = await ScanRemoteAsync(pair, pair.SelectedSubfolders, ct);
+        var remoteNames = new HashSet<string>(remoteFiles.Keys, PathKey.Comparer);
         _logger.LogInformation("Initial sync: found {Remote} remote files for pair '{Id}'.", remoteFiles.Count, pair.Id);
 
         // Collect local files and categorize them
@@ -803,8 +820,8 @@ public sealed partial class SyncEngine : ISyncEngine
             if (new FileInfo(absPath).Length > pair.MaxFileSizeBytes) continue;
             localFiles.Add(rel);
 
-            if (remoteFiles.TryGetValue(rel, out var remoteFile))
-                toBothExist.Add((absPath, rel, remoteFile));
+            if (remoteNames.TryGetValue(rel, out var drivePath))
+                toBothExist.Add((absPath, drivePath, remoteFiles[drivePath]));
             else
                 toUpload.Add((absPath, rel));
         }
@@ -1014,6 +1031,7 @@ public sealed partial class SyncEngine : ISyncEngine
             ? Array.Empty<string>()
             : newLocalFiles.Select(f => f.rel.Split('/')[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var remoteFiles = await ScanRemoteAsync(pair, folders, ct);
+        var remoteNames = new HashSet<string>(remoteFiles.Keys, PathKey.Comparer);
         _logger.LogInformation("Reconciliation: found {Remote} remote files for comparison.", remoteFiles.Count);
 
         // Categorize: both-exist vs upload-only
@@ -1022,8 +1040,8 @@ public sealed partial class SyncEngine : ISyncEngine
 
         foreach (var (absPath, rel) in newLocalFiles)
         {
-            if (remoteFiles.TryGetValue(rel, out var remoteFile))
-                toBothExist.Add((absPath, rel, remoteFile));
+            if (remoteNames.TryGetValue(rel, out var drivePath))
+                toBothExist.Add((absPath, drivePath, remoteFiles[drivePath]));
             else
                 toUpload.Add((absPath, rel));
         }
@@ -2524,6 +2542,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     public async ValueTask DisposeAsync()
     {
+        _stopping = true;
         // Cancel running consumer/poll tasks
         if (_internalCts is not null)
         {
@@ -2544,6 +2563,10 @@ public sealed partial class SyncEngine : ISyncEngine
         }
 
         StopFileSystemWatcher();
+        // Sync Now may be executing independently of the scheduled poll.
+        // Leave the managed gate available for any queued callers to observe shutdown.
+        await _cycleLock.WaitAsync();
+        _cycleLock.Release();
         _publicationLock.Dispose();
         _transferSlim.Dispose();
         if (_changeQueue is IDisposable d) d.Dispose();

@@ -296,6 +296,38 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Fact]
+    public async Task OverlappingSyncNow_WaitsForPriorCheckpointAndHonorsCancellation()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>())).Returns(async () =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return ((IReadOnlyList<Change>)Array.Empty<Change>(), "middle");
+        });
+        h.Drive.Setup(d => d.ListChangesAsync("middle", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Change>)Array.Empty<Change>(), "last"));
+        var first = h.Engine.TriggerSyncAsync(default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var cancel = new CancellationTokenSource();
+            var waiter = h.Engine.TriggerSyncAsync(cancel.Token);
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally { release.TrySetResult(); }
+        await Task.WhenAll(first, h.Engine.TriggerSyncAsync(default));
+        h.Drive.Verify(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()), Times.Once);
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("last");
+        await h.Engine.DisposeAsync();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
