@@ -157,6 +157,8 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
                 if (path is null)
                 {
                     await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Cancelled, ct: ct);
+                    if (del.Side == SyncSide.Local)
+                        LogKeptLocal(del);
                     continue;
                 }
                 record = del with { TrashPath = path };
@@ -199,6 +201,16 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         return false;
     }
 
+    private void LogKeptLocal(DeletionRecord del)
+    {
+        _logger.LogInformation("Skipped local trash for {Path}: removal could not be verified.", del.RelativePath);
+        _ = _activityLog?.RecordAsync(new ActivityRecord
+        {
+            SyncPairId = del.SyncPairId, Type = ActivityType.Info, RelativePath = del.RelativePath,
+            Details = "Local trash skipped. Review the file manually. Its identity, contents or Drive removal could not be verified."
+        });
+    }
+
     private async Task<string?> TrashUnchangedLocalAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
     {
         if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair) || string.IsNullOrEmpty(del.DriveFileId)) return null;
@@ -213,7 +225,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
         if (del.LocalIdentity is null || string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
         return await _trashManager.MoveVerifiedAsync(pair.Id, path, del.RelativePath, baseline.ContentHash,
-            move => _atomicWriter.CommitMove(path, null, move), ct, del.LocalIdentity);
+            move => _atomicWriter.CommitMove(path, null, move), ct, del.LocalIdentity, requireMainStreamOnly: true);
     }
 
     public async Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct = default)

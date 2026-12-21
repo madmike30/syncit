@@ -61,13 +61,25 @@ internal static class VerifiedFileMove
             ? Convert.ToHexString(info) : null;
     }
 
+    private static bool HasOnlyMainStream(SafeFileHandle handle)
+    {
+        // FILE_STREAM_INFO: one entry, exactly the unnamed data stream. A short
+        // buffer, unsupported filesystem or unreadable stream list is unverified.
+        const int fileStreamInfo = 7;
+        var info = new byte[64];
+        return GetFileInformationByHandleEx(handle, fileStreamInfo, info, info.Length) &&
+            BitConverter.ToUInt32(info, 0) == 0 && BitConverter.ToUInt32(info, 4) == 14 &&
+            System.Text.Encoding.Unicode.GetString(info, 24, 14) == "::$DATA";
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int type, [Out] byte[] info, int size);
 
     // Hash and rename through one Windows handle. Deny writers and replacement throughout.
     // A sharing violation or cross-volume destination must never fall back to a path-based move.
     internal static async Task<string?> TryMoveAsync(string path, Func<string> destinationPath,
-        string expectedHash, Action<Action> commit, CancellationToken ct, string? expectedIdentity = null)
+        string expectedHash, Action<Action> commit, CancellationToken ct, string? expectedIdentity = null,
+        bool requireMainStreamOnly = false)
     {
         const uint readAndDelete = 0x80000000 | 0x00010000;
         const uint openExisting = 3;
@@ -89,6 +101,7 @@ internal static class VerifiedFileMove
         BitConverter.GetBytes(name.Length).CopyTo(info, lengthOffset);
         name.CopyTo(info, lengthOffset + sizeof(int));
         ct.ThrowIfCancellationRequested();
+        if (requireMainStreamOnly && !HasOnlyMainStream(handle)) return null;
         commit(() =>
         {
             const int fileRenameInfo = 3;

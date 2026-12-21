@@ -1667,7 +1667,7 @@ public sealed partial class SyncEngine : ISyncEngine
                         Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalTrashManager>.Instance);
                     if (!trash.IsSameVolume(outputPath)) throw new ExportCollisionException();
                     var archived = await trash.MoveVerifiedAsync(pair.Id, outputPath, relativePath, previous.ContentHash,
-                        move => _atomicWriter.CommitMove(outputPath, null, move), ct);
+                        move => _atomicWriter.CommitMove(outputPath, null, move), ct, requireMainStreamOnly: true);
                     if (archived is null) throw new ExportCollisionException();
                     // Windows cannot prune a trash bucket containing a read-only export.
                     // Clear the attribute only on the verified, archived copy.

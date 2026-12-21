@@ -405,7 +405,9 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     [InlineData(true, false)]
     [InlineData(true, true)]
     [InlineData(false, false, true)]
-    public async Task RemovedFromDriveView_MustBeReviewedBeforeLocalTrash(bool timestampChanged, bool contentChanged, bool replaced = false)
+    [InlineData(false, false, false, true)]
+    public async Task RemovedFromDriveView_MustBeReviewedBeforeLocalTrash(bool timestampChanged, bool contentChanged,
+        bool replaced = false, bool extraStream = false)
     {
         Directory.CreateDirectory(_pair.LocalPath);
         var name = Guid.NewGuid().ToString() + ".txt";
@@ -425,6 +427,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         await _coordinator.ExecuteApprovedAsync(_pair);
         File.Exists(path).Should().BeTrue();
         await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
+        if (extraStream) await File.WriteAllTextAsync(path + ":notes", "new stream");
         if (replaced)
         {
             File.Move(path, path + ".original");
@@ -435,8 +438,8 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         if (contentChanged) await File.WriteAllTextAsync(path, "changed");
         if (timestampChanged) File.SetLastWriteTimeUtc(path, local.ModifiedUtc.AddMinutes(2));
         await _coordinator.ExecuteApprovedAsync(_pair);
-        File.Exists(path).Should().Be(contentChanged || replaced);
-        if (replaced) File.ReadAllText(path + ":notes").Should().Be("new stream");
+        File.Exists(path).Should().Be(contentChanged || replaced || extraStream);
+        if (replaced || extraStream) File.ReadAllText(path + ":notes").Should().Be("new stream");
         if (contentChanged) File.ReadAllText(path).Should().Be("changed");
     }
 

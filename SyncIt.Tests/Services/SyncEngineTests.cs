@@ -320,6 +320,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
     [InlineData("during")]
     [InlineData("unchanged")]
     [InlineData("readonly")]
+    [InlineData("stream")]
     public async Task WorkspaceEdit_UpdatesOnlyUnchangedProvenExport(string scenario)
     {
         using var root = new TempDirectory();
@@ -333,6 +334,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
         var modified = scenario is "before" or "during";
         if (scenario == "before") await File.WriteAllTextAsync(path, "own");
         if (scenario == "readonly") File.SetAttributes(path, FileAttributes.ReadOnly);
+        if (scenario == "stream") await File.WriteAllTextAsync(path + ":notes", "keep");
         _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
             .ReturnsAsync(new FileRecord { DriveFileId = "id", MimeType = GoogleDocExportMap.DocMime });
         _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative)).ReturnsAsync(local);
@@ -346,6 +348,12 @@ public sealed class SyncEngineTests : IAsyncLifetime
         var handler = typeof(SyncEngine).GetMethod("HandleRemoteChangeAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         await (Task)handler.Invoke(_engine, [doc, relative, _pair, CancellationToken.None])!;
+        if (scenario == "stream")
+        {
+            File.ReadAllText(path).Should().Be("old");
+            File.ReadAllText(path + ":notes").Should().Be("keep");
+            return;
+        }
         File.ReadAllText(path).Should().Be(modified ? "own" : "new");
         if (!modified)
         {

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Keep files with additional or unverifiable Windows data streams out of automatic local trash and export rotation.
 - Bind queued local trash moves to the Windows volume and file ID. Cancel stale or unverifiable moves even for identical replacement bytes.
 - Let normal retention prune archived read-only exports while keeping the active export preference intact.
 - Protect concurrent local saves during Workspace refresh. Stage the new export, move only verified prior bytes to local trash, and never overwrite a replacement.
