@@ -1307,7 +1307,7 @@ public sealed partial class SyncEngine : ISyncEngine
         // Skip if the Drive revision matches our baseline — this is our own upload being
         // echoed back by the Changes API. No action needed; avoids unnecessary re-downloads
         // that can trigger FSW events and (in rare races) duplicate uploads.
-        if (remoteBaseline is not null
+        if (remoteBaseline is not null && remoteBaseline.DriveFileId == file.Id
             && !string.IsNullOrEmpty(remoteBaseline.DriveRevisionId)
             && remoteBaseline.DriveRevisionId == file.HeadRevisionId)
         {
@@ -1315,36 +1315,61 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
 
-        // Detect remote rename: if the DriveFileId exists in our baseline under a different
-        // path, this is a rename/move. Clean up the old local file and baselines.
-        if (remoteBaseline is null && file.Id is not null)
+        // A new Drive identity has no right to replace an occupied local path. Keep the
+        // change token for retry on conflict, including when a later item reuses a moved name.
+        if (file.Id is not null && (remoteBaseline is null || remoteBaseline.DriveFileId != file.Id))
         {
-            var oldRemote = await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id);
-
-            if (oldRemote is not null && !string.Equals(oldRemote.RelativePath, relativePath, StringComparison.OrdinalIgnoreCase))
+            var old = await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id);
+            var moved = old is not null && !PathKey.Comparer.Equals(old.RelativePath, relativePath);
+            if (file.MimeType == "application/vnd.google-apps.folder")
             {
-                _logger.LogInformation("Remote rename detected: '{Old}' → '{New}'", oldRemote.RelativePath, relativePath);
-                var oldLocalPath = PathHelper.ToAbsolute(pair.LocalPath, oldRemote.RelativePath);
-                // Materialize the destination without replacing a local file that arrived concurrently.
-                // Keep excluded sources intact. Retire only a verified unchanged copy, recoverably.
-                await DownloadNewRemoteItemAsync(file, relativePath, pair, ct);
-                if (!IOFile.Exists(localAbsPath) ||
-                    (await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath))?.DriveFileId != file.Id)
-                    return;
-                if (_globFilter.IsIncluded(oldRemote.RelativePath, pair) && IOFile.Exists(oldLocalPath) &&
-                    await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, oldRemote.RelativePath) is
-                        { IsDeleted: false, ContentHash: { Length: > 0 } hash })
-                {
-                    var trash = new LocalTrashManager(_config.LocalTrashPath,
-                        Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalTrashManager>.Instance);
-                    await trash.MoveVerifiedAsync(pair.Id, oldLocalPath, oldRemote.RelativePath, hash,
-                        () => _atomicWriter.SuppressPath(oldLocalPath), ct);
-                }
-                await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, oldRemote.RelativePath);
-                await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Local, oldRemote.RelativePath);
-                LogActivity(ActivityType.Renamed, relativePath, details: $"Renamed from {oldRemote.RelativePath}");
+                await DownloadRemoteFileAsync(file, relativePath, pair, ct);
                 return;
             }
+
+            if (moved && !Path.Exists(localAbsPath) && _globFilter.IsIncluded(old!.RelativePath, pair) &&
+                file.Md5Checksum is { Length: > 0 } hash)
+            {
+                var source = PathHelper.ToAbsolute(pair.LocalPath, old.RelativePath);
+                var tracked = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, old.RelativePath);
+                if (IOFile.Exists(source) && tracked is { IsDeleted: false } &&
+                    string.Equals(tracked.ContentHash, hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    PathHelper.EnsureDirectory(Path.GetDirectoryName(localAbsPath)!);
+                    await VerifiedFileMove.TryMoveAsync(source, () => localAbsPath, hash, () =>
+                    {
+                        _atomicWriter.SuppressPath(source);
+                        _atomicWriter.SuppressPath(localAbsPath);
+                    }, ct);
+                }
+            }
+
+            if (Path.Exists(localAbsPath))
+            {
+                if (!IOFile.Exists(localAbsPath) || string.IsNullOrEmpty(file.Md5Checksum) ||
+                    !string.Equals(await HashHelper.ComputeMd5Async(localAbsPath, ct), file.Md5Checksum,
+                        StringComparison.OrdinalIgnoreCase))
+                    throw new IOException($"Sync conflict: move or rename the existing local item '{relativePath}' to continue.");
+                var info = new FileInfo(localAbsPath);
+                await _stateStore.UpsertRecordAsync(new FileRecord
+                {
+                    SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = relativePath,
+                    SizeBytes = info.Length, ModifiedUtc = info.LastWriteTimeUtc, ContentHash = file.Md5Checksum
+                });
+                await _stateStore.UpsertRecordAsync(BuildRemoteRecord(pair.Id, relativePath, file));
+            }
+            else
+                await DownloadRemoteFileAsync(file, relativePath, pair, ct, restore: true);
+
+            if (moved)
+            {
+                await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, old!.RelativePath);
+                // Retain a preserved source's local history so startup cannot treat it as a new upload.
+                if (!Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, old.RelativePath)))
+                    await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Local, old.RelativePath);
+                LogActivity(ActivityType.Renamed, relativePath, details: $"Renamed from {old.RelativePath}");
+            }
+            return;
         }
 
         // Check if local also changed since baseline → conflict

@@ -283,7 +283,50 @@ public sealed class V14FeatureTests
             ModifiedTimeDateTimeOffset = DateTime.UtcNow };
         await Invoke(h.Engine, "HandleRemoteChangeAsync", file, "new.txt", h.Pair, CancellationToken.None);
         File.ReadAllText(old).Should().Be("edited locally");
+        (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Local, "private/old.txt")).Should().NotBeNull();
         File.Exists(Path.Combine(temp.Path, "new.txt")).Should().BeTrue();
+        if (!excluded)
+        {
+            var replacement = new DriveFile { Id = "another", Name = "old.txt", MimeType = "text/plain", Md5Checksum = "changed" };
+            await Assert.ThrowsAsync<IOException>(() => Invoke(h.Engine, "HandleRemoteChangeAsync", replacement,
+                "private/old.txt", h.Pair, CancellationToken.None));
+            File.ReadAllText(old).Should().Be("edited locally");
+        }
+        await h.Engine.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoteMove_RenamesUnchangedCopyOrReportsOccupiedDestination(bool occupied)
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path);
+        var source = Path.Combine(temp.Path, "old.txt");
+        var target = Path.Combine(temp.Path, "new.txt");
+        await File.WriteAllTextAsync(source, "original");
+        if (occupied) await File.WriteAllTextAsync(target, "mine");
+        var hash = await HashHelper.ComputeMd5Async(source);
+        foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                RelativePath = "old.txt", DriveFileId = "id", ContentHash = hash });
+        var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain", Md5Checksum = hash,
+            ModifiedTimeDateTimeOffset = DateTime.UtcNow };
+        Task Move() => Invoke(h.Engine, "HandleRemoteChangeAsync", file, "new.txt", h.Pair, CancellationToken.None);
+        if (occupied)
+        {
+            await Assert.ThrowsAsync<IOException>(Move);
+            File.ReadAllText(target).Should().Be("mine");
+            File.ReadAllText(source).Should().Be("original");
+        }
+        else
+        {
+            await Move();
+            File.ReadAllText(target).Should().Be("original");
+            File.Exists(source).Should().BeFalse();
+            (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "new.txt"))!.DriveFileId.Should().Be("id");
+        }
+        h.Drive.VerifyNoOtherCalls();
         await h.Engine.DisposeAsync();
     }
 

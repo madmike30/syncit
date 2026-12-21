@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Rename identical local copies in place for Drive moves. Surface occupied destinations and retain the change checkpoint for retry.
 - Keep files and folders on Drive when deleted locally. Hold individual files for exclusion or restore. Cloud deletion is manual in Drive.
 - Reject redirected local trash targets and unscoped legacy decisions. Preserve edited or excluded local copies when a Drive item moves.
 - Bind decisions to the sync roots, lock local files through verification and rename, and save exclusions atomically.
