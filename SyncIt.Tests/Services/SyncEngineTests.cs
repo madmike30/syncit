@@ -133,6 +133,12 @@ public sealed class SyncEngineTests : IAsyncLifetime
             .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.WriteByte(42)).Returns(Task.CompletedTask);
         await _engine.RestoreMissingAsync(item, CancellationToken.None);
         File.ReadAllBytes(Path.Combine(root.Path, "Notes.docx")).Should().Equal((byte)42);
+        var second = item with { Id = "second", DriveFileId = "gone" };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _engine.RestoreMissingAsync(second, CancellationToken.None));
+        _mockDeletionCoordinator.Verify(d => d.ResolveAsync(_pair.Id,
+            It.Is<IReadOnlyCollection<string>>(ids => ids.Count == 1 && ids.Contains(item.Id)),
+            false, It.IsAny<CancellationToken>()), Times.Once);
+        _mockDeletionCoordinator.VerifyNoOtherCalls();
     }
 
     [Fact]

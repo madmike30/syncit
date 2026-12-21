@@ -1719,7 +1719,10 @@ public sealed partial class SyncItApp : ApplicationContext
                     catch { pair.CloudOnlyPaths = before; throw; }
                 }
                 if (form.Decision == ReviewAction.Restore)
+                {
                     foreach (var item in selected) await engine.RestoreMissingAsync(item, ct);
+                    return;
+                }
                 await coordinator.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(),
                     form.Decision == ReviewAction.Trash, ct);
             }

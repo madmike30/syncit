@@ -311,6 +311,8 @@ public sealed partial class SyncEngine : ISyncEngine
             throw new InvalidOperationException("The local location changed. Restore stopped.");
         await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true);
         if (!IOFile.Exists(path)) throw new IOException("Restore could not be verified.");
+        // Finish each successful file before attempting the next or observing shutdown.
+        await _deletionCoordinator.ResolveAsync(_pair.Id, [item.Id], false, CancellationToken.None);
     }
 
     public void Pause()  { Interlocked.Exchange(ref _paused, 1); SetState(SyncState.Paused); }
