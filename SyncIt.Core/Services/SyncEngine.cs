@@ -782,13 +782,11 @@ public sealed partial class SyncEngine : ISyncEngine
                 }
                 if (pair.KeepsDriveItem(change.FileId))
                 {
+                    Interlocked.Increment(ref _keptChangeVersion);
                     foreach (var (path, id) in _keptNameCollisions)
                     {
                         if (id == change.FileId && _globFilter.IsIncluded(path, pair))
-                            _changeQueue.Enqueue(new ChangeEvent
-                            {
-                                SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = path, Kind = ChangeKind.Created
-                            });
+                            RetryOccupiedName(pair, path);
                     }
                     continue;
                 }
@@ -1832,6 +1830,14 @@ public sealed partial class SyncEngine : ISyncEngine
     // A kept ID can still occupy a new local file's name. Retry when Drive reports a change to that ID.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _keptNameCollisions = new(PathKey.Comparer);
 
+    private long _keptChangeVersion;
+
+    private void RetryOccupiedName(SyncPair pair, string path) =>
+        _changeQueue.Enqueue(new ChangeEvent
+        {
+            SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = path, Kind = ChangeKind.Created
+        });
+
     private async Task<bool> IsBlockedMoveAsync(SyncPair pair, string path, string? driveId, CancellationToken ct,
         bool resolvingCopy = false)
     {
@@ -1882,11 +1888,19 @@ public sealed partial class SyncEngine : ISyncEngine
         // creating a duplicate. Same content: just record it. Different content: conflict rules.
         if (existingDriveFileId is null)
         {
+            var beforeLookup = Interlocked.Read(ref _keptChangeVersion);
             var existingRemote = await _driveService.FindFileAsync(parentId, fileName, ct);
             if (!pair.KeepsDriveItem(existingRemote?.Id)) _keptNameCollisions.TryRemove(relativePath, out _);
             if (existingRemote?.Id is not null)
             {
-                if (await IsBlockedMoveAsync(pair, relativePath, existingRemote.Id, ct)) return false;
+                if (await IsBlockedMoveAsync(pair, relativePath, existingRemote.Id, ct))
+                {
+                    // A poll may have consumed the rename while the lookup was in flight,
+                    // before this path was registered for notifications.
+                    if (pair.KeepsDriveItem(existingRemote.Id) && beforeLookup != Interlocked.Read(ref _keptChangeVersion))
+                        RetryOccupiedName(pair, relativePath);
+                    return false;
+                }
                 var localHash = await HashHelper.ComputeMd5Async(absolutePath, ct);
                 var info = new FileInfo(absolutePath);
                 var localRecord = new FileRecord

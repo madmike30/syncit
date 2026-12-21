@@ -492,8 +492,10 @@ public sealed class V14FeatureTests
         writes.Should().Be(2);
     }
 
-    [Fact]
-    public async Task KeptName_ReportsBlockedUploadAndRetriesWhenDriveReleasesName()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeptName_ReportsBlockedUploadAndRetriesWhenDriveReleasesName(bool duringLookup)
     {
         using var root = new TempDirectory();
         var activity = new Mock<IActivityLog>();
@@ -502,23 +504,35 @@ public sealed class V14FeatureTests
         File.WriteAllText(path, "unrelated");
         File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
         var kept = new DriveFile { Id = "kept", Name = "new.txt", MimeType = "text/plain" };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         h.Drive.SetupSequence(d => d.FindFileAsync(h.Pair.RemoteFolderId, "new.txt", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(kept).ReturnsAsync((DriveFile?)null);
+            .Returns(async () =>
+            {
+                started.SetResult();
+                await release.Task;
+                return kept;
+            }).ReturnsAsync((DriveFile?)null);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var ct = timeout.Token;
         var ev = new ChangeEvent { SyncPairId = h.Pair.Id, RelativePath = "new.txt", Kind = ChangeKind.Created };
-        await Invoke(h.Engine, "HandleLocalChangeAsync", ev, h.Pair, ct);
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        var moved = new DriveFile { Id = "kept", Name = "archive.txt", MimeType = "text/plain" };
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Change>)new[] { new Change { File = moved, FileId = "kept" } }, "after"));
+        var upload = Invoke(h.Engine, "HandleLocalChangeAsync", ev, h.Pair, ct);
+        await started.Task.WaitAsync(ct);
+        if (duringLookup) await h.Engine.TriggerSyncAsync(ct);
+        release.SetResult();
+        await upload;
         activity.Verify(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error &&
             r.RelativePath == "new.txt" && r.Details!.Contains("cloud-only")), It.IsAny<CancellationToken>()), Times.Once);
         h.Drive.Invocations.Should().NotContain(i => i.Method.Name == "UploadFileAsync" || i.Method.Name == "UpdateFileAsync");
-        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
-        kept.Name = "archive.txt";
-        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(((IReadOnlyList<Change>)new[] { new Change { File = kept, FileId = "kept" } }, "after"));
+
         h.Drive.Setup(d => d.UploadFileAsync(path, "new.txt", h.Pair.RemoteFolderId, It.IsAny<string>(),
             It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new DriveFile { Id = "fresh", Name = "new.txt", MimeType = "text/plain" });
-        await h.Engine.TriggerSyncAsync(ct);
+        if (!duringLookup) await h.Engine.TriggerSyncAsync(ct);
         var queue = (IChangeQueue)typeof(SyncEngine).GetField("_changeQueue", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(h.Engine)!;
         await foreach (var retry in queue.ReadAllAsync(ct))
         {
