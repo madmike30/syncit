@@ -46,8 +46,10 @@ public sealed class LocalTrashManager
 
     internal Task<string?> MoveVerifiedAsync(string pairId, string path, string relativePath,
         string expectedHash, Action<Action> commit, CancellationToken ct, string? expectedIdentity = null,
-        bool requireMainStreamOnly = false) =>
-        VerifiedFileMove.TryMoveAsync(path, () => PrepareDestination(pairId, relativePath), expectedHash, commit, ct,
+        bool requireMainStreamOnly = false, bool keepIndefinitely = false) =>
+        VerifiedFileMove.TryMoveAsync(path, () => keepIndefinitely
+                ? Path.Combine(_trashRoot, pairId, "Protected", Guid.NewGuid().ToString("N"), relativePath)
+                : PrepareDestination(pairId, relativePath), expectedHash, commit, ct,
             expectedIdentity, requireMainStreamOnly
                 ? Path.GetFullPath(Path.Combine(_trashRoot, pairId, "Protected", Guid.NewGuid().ToString("N")))
                 : null);

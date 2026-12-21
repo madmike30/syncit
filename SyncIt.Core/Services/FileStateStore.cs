@@ -65,7 +65,7 @@ public sealed class FileStateStore : IFileStateStore
         {
             columns.CommandText = "SELECT COUNT(*) FROM pragma_table_info('file_records') WHERE name='local_identity'";
             if (Convert.ToInt32(await columns.ExecuteScalarAsync(ct)) == 0)
-                await ExecuteNonQueryAsync(conn, "ALTER TABLE file_records ADD COLUMN local_identity TEXT", ct);
+                await ExecuteNonQueryAsync(conn, "ALTER TABLE file_records ADD COLUMN local_identity TEXT DEFAULT 'legacy'", ct);
         }
 
         await ExecuteNonQueryAsync(conn, """
@@ -350,7 +350,7 @@ public sealed class FileStateStore : IFileStateStore
         ContentHash     = r.IsDBNull(7) ? null : r.GetString(7),
         IsDeleted       = r.GetInt32(8) == 1,
         MimeType        = r.IsDBNull(9) ? null : r.GetString(9),
-        LocalIdentity   = r["local_identity"] as string,
+        LocalIdentity   = (SyncSide)r.GetInt32(1) == SyncSide.Local ? r["local_identity"] as string : null,
         RecordedUtc     = DateTime.Parse(r.GetString(10), null, System.Globalization.DateTimeStyles.RoundtripKind),
     };
 

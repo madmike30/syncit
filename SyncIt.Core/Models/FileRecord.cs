@@ -18,6 +18,9 @@ public class FileRecord
 
     // A local Workspace export also records its source ID as proof of origin.
     public string? DriveFileId   { get; set; }
+    // Only records that predate the identity column have this migration marker.
+    // It is never a valid Windows identity for rename or trash.
+    internal const string LegacyIdentity = "legacy";
     public string?   LocalIdentity { get; set; }
     public string? DriveRevisionId { get; set; }
 

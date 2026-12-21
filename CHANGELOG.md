@@ -2,6 +2,8 @@
 
 ## 1.5.0 - Release candidate
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
+- Preserve the first pre-upgrade binary outside automatic cleanup on a verified same-ID refresh. Require matching history, size, timestamp and bytes. Never use legacy identity for rename or deletion.
+- Resolve Prefer Remote only after preserving the exact compared edit. Require a separate verified Keep Both copy before updating Drive. Never report skipped publication as resolved.
 - Use one staged, create-only publication path for small and large Drive downloads and Workspace exports. Preserve concurrent saves and report conflicts before advancing.
 - Persist local Windows identity at sync. Preserve unverified originals during Drive renames, trash decisions and remote-wins conflict handling, including queued watcher events.
 - Report new download conflicts when a local path appears after inventory, including during transfer. Preserve the local file and record the recovery step before advancing.

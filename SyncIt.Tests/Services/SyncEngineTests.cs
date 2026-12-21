@@ -488,6 +488,94 @@ public sealed class SyncEngineTests : IAsyncLifetime
             r.RelativePath == relative), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyBinaryRescan_RefreshesOnlyVerifiedHistoryAndProtectsPreviousCopy(bool unchanged)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _config.LocalTrashPath = Path.Combine(root.Path, "test-trash");
+        const string relative = "doc.txt";
+        var path = Path.Combine(root.Path, relative);
+        await File.WriteAllTextAsync(path, "old");
+        var hash = await HashHelper.ComputeMd5Async(path);
+        var local = new FileRecord { LocalIdentity = FileRecord.LegacyIdentity, ContentHash = hash,
+            SizeBytes = 3, ModifiedUtc = File.GetLastWriteTimeUtc(path) };
+        if (!unchanged) File.SetLastWriteTimeUtc(path, local.ModifiedUtc.AddMinutes(1));
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative)).ReturnsAsync(local);
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
+            .ReturnsAsync(new FileRecord { DriveFileId = "id", DriveRevisionId = "before", ContentHash = hash });
+        var file = new Google.Apis.Drive.v3.Data.File { Id = "id", Name = relative, MimeType = "text/plain",
+            HeadRevisionId = "after", Md5Checksum = HashHelper.ComputeMd5(new MemoryStream("new"u8.ToArray())) };
+        _mockDrive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.Write("new"u8))
+            .Returns(Task.CompletedTask);
+        var handler = typeof(SyncEngine).GetMethod("HandleBothExistAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await (Task)handler.Invoke(_engine, [relative, path, file, _pair, CancellationToken.None])!;
+        File.ReadAllText(path).Should().Be(unchanged ? "new" : "old");
+        if (unchanged)
+        {
+            var protectedRoot = Path.Combine(_config.LocalTrashPath, _pair.Id, "Protected");
+            File.ReadAllText(Directory.GetFiles(protectedRoot, relative, SearchOption.AllDirectories).Single()).Should().Be("old");
+        }
+        else _mockStateStore.Verify(s => s.UpsertRecordAsync(It.IsAny<FileRecord>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(ConflictOutcome.UseRemote, false)]
+    [InlineData(ConflictOutcome.UseRemote, true)]
+    [InlineData(ConflictOutcome.KeepBoth, false)]
+    [InlineData(ConflictOutcome.KeepBoth, true)]
+    public async Task TwoSidedConflict_RequiresSuccessfulPublication(ConflictOutcome outcome, bool collision)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _config.LocalTrashPath = Path.Combine(root.Path, "test-trash");
+        const string relative = "draft.txt", copy = "draft.conflict.txt";
+        var path = Path.Combine(root.Path, relative);
+        var alternate = Path.Combine(root.Path, copy);
+        await File.WriteAllTextAsync(path, "mine");
+        var local = new FileRecord { RelativePath = relative, ContentHash = await HashHelper.ComputeMd5Async(path) };
+        var baseline = new FileRecord { LocalIdentity = VerifiedFileMove.ReadIdentity(path), ContentHash = "old" };
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
+            .ReturnsAsync(new FileRecord { DriveFileId = "id", DriveRevisionId = "before" });
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative)).ReturnsAsync(baseline);
+        var file = new Google.Apis.Drive.v3.Data.File { Id = "id", Name = relative, MimeType = "text/plain",
+            HeadRevisionId = "after", Md5Checksum = HashHelper.ComputeMd5(new MemoryStream("new"u8.ToArray())) };
+        _mockConflictResolver.Setup(r => r.Resolve(It.IsAny<ConflictPolicyOptions>(), It.IsAny<ConflictContext>()))
+            .Returns(new ConflictResolutionAction { Outcome = outcome, KeepBothRemotePath = copy });
+        if (collision && outcome == ConflictOutcome.KeepBoth) await File.WriteAllTextAsync(alternate, "existing");
+        _mockDrive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) =>
+            {
+                if (collision && outcome == ConflictOutcome.UseRemote) File.WriteAllText(path, "later");
+                stream.Write("new"u8);
+            }).Returns(Task.CompletedTask);
+        _mockDrive.Setup(d => d.UpdateFileAsync("id", path, It.IsAny<string>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Google.Apis.Drive.v3.Data.File { Id = "id", Md5Checksum = local.ContentHash });
+        var handler = typeof(SyncEngine).GetMethod("ResolveConflictAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await (Task)handler.Invoke(_engine, [local, file, relative, _pair, CancellationToken.None])!;
+        _mockDrive.Verify(d => d.UpdateFileAsync("id", path, It.IsAny<string>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()),
+            !collision && outcome == ConflictOutcome.KeepBoth ? Times.Once() : Times.Never());
+        if (outcome == ConflictOutcome.KeepBoth)
+        {
+            File.ReadAllText(alternate).Should().Be(collision ? "existing" : "new");
+            File.ReadAllText(path).Should().Be("mine");
+            _mockStateStore.Verify(s => s.UpsertRecordAsync(It.Is<FileRecord>(r => r.RelativePath == copy)), Times.Never);
+        }
+        else
+        {
+            File.ReadAllText(path).Should().Be(collision ? "later" : "new");
+            if (!collision)
+                File.ReadAllText(Directory.GetFiles(_config.LocalTrashPath, relative, SearchOption.AllDirectories).Single()).Should().Be("mine");
+        }
+        if (collision)
+            _activity.Verify(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task MultipleDriveRemovals_AreJournaledTogetherBeforeCheckpoint()
     {
