@@ -432,6 +432,49 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InterruptedMissingTarget_ReleasesPublicationForReviewOrFirstDownload(bool tracked)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var remote = new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote, RelativePath = "missing.txt", DriveFileId = "id" };
+        var local = new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local, RelativePath = "missing.txt", LocalIdentity = "staged" };
+        if (tracked) await h.Store.UpsertRecordAsync(remote);
+        await h.Store.StagePublicationAsync(new(remote, local), default);
+        await Invoke(h.Engine, "RecoverPublicationsAsync", h.Pair, CancellationToken.None);
+        (await h.Store.PendingPublicationsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Count.Should().Be(tracked ? 0 : 1);
+        h.Drive.VerifyNoOtherCalls();
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task InterruptedBeforePublication_RechecksOriginalWithoutAdoptingStagedBytes()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var path = Path.Combine(root.Path, "test.txt");
+        File.WriteAllText(path, "old");
+        File.WriteAllText(path + ".temp", "updated");
+        var remote = new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote, RelativePath = "test.txt",
+            DriveFileId = "id", DriveRevisionId = "before", ContentHash = await HashHelper.ComputeMd5Async(path) };
+        var local = new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local, RelativePath = "test.txt",
+            LocalIdentity = VerifiedFileMove.ReadIdentity(path), ContentHash = remote.ContentHash };
+        await h.Store.SaveTransferAsync(remote, local);
+        remote.DriveRevisionId = "after";
+        local.LocalIdentity = VerifiedFileMove.ReadIdentity(path + ".temp");
+        local.ContentHash = await HashHelper.ComputeMd5Async(path + ".temp");
+        await h.Store.StagePublicationAsync(new(remote, local), default);
+        await Invoke(h.Engine, "RecoverPublicationsAsync", h.Pair, CancellationToken.None);
+        (await h.Store.PendingPublicationsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle();
+        (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "test.txt"))!.DriveRevisionId.Should().Be("before");
+        File.ReadAllText(path).Should().Be("old");
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task InterruptedPublication_RecoversBeforePollingAndProtectsAgainstStaleWatcherEvents()
     {

@@ -335,6 +335,19 @@ public sealed partial class SyncEngine : ISyncEngine
         var folder = file.MimeType == "application/vnd.google-apps.folder";
         if (IOFile.Exists(path) || (!folder && Directory.Exists(path)) || !Directory.Exists(_pair.LocalPath))
             throw new InvalidOperationException("The local location changed. Restore stopped.");
+        // Recovery-only startup can reach explicit restore before normal reconciliation.
+        if (!folder)
+        {
+            await _publicationLock.WaitAsync(ct);
+            try
+            {
+                foreach (var pending in await _stateStore.PendingPublicationsAsync(_pair.Id, ct) ?? [])
+                    if (pending.Remote.DriveFileId == item.DriveFileId && pending.Local.RelativePath == item.RelativePath &&
+                        pending.Local.LocalIdentity != null && !Path.Exists(path))
+                        await _stateStore.DiscardPublicationAsync(_pair.Id, item.RelativePath, pending.Local.LocalIdentity);
+            }
+            finally { _publicationLock.Release(); }
+        }
         // A selected child may have created its parent during an earlier restore.
         if (!folder || !Directory.Exists(path))
             await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true);
@@ -1848,8 +1861,25 @@ public sealed partial class SyncEngine : ISyncEngine
                 {
                     if (local.LocalIdentity is null) continue;
                     using var read = IOFile.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    if (VerifiedFileMove.ReadIdentity(path) != local.LocalIdentity)
+                    var identity = VerifiedFileMove.ReadIdentity(path);
+                    if (identity != local.LocalIdentity)
                     {
+                        // A crash can also precede publication. A verified original
+                        // means the staged download never became the live copy.
+                        var original = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, local.RelativePath);
+                        var remote = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, local.RelativePath);
+                        if (original is { IsDeleted: false, ContentHash: not null, LocalIdentity: not null } &&
+                            remote is { IsDeleted: false, DriveFileId: not null } && remote.DriveFileId == item.Remote.DriveFileId &&
+                            identity != null && (identity == original.LocalIdentity ||
+                                (original.LocalIdentity == FileRecord.LegacyIdentity &&
+                                 original.ModifiedUtc == IOFile.GetLastWriteTimeUtc(path) &&
+                                 original.SizeBytes == new FileInfo(path).Length)) &&
+                            string.Equals(original.ContentHash, await HashHelper.ComputeMd5Async(path, ct), StringComparison.OrdinalIgnoreCase))
+                        {
+                            await _stateStore.DeferDownloadAsync(pair.Id, new(remote.DriveFileId, local.RelativePath), ct);
+                            await _stateStore.DiscardPublicationAsync(pair.Id, local.RelativePath, local.LocalIdentity);
+                            continue;
+                        }
                         await ReportCollisionAsync(pair, local.RelativePath, "Interrupted download was replaced. Review both copies.");
                         continue;
                     }
@@ -1857,6 +1887,18 @@ public sealed partial class SyncEngine : ISyncEngine
                         await _stateStore.RecoverTransferAsync(item.Remote, local);
                     else
                         await ReportCollisionAsync(pair, local.RelativePath, "Interrupted download was edited. Review the local and Drive copies.");
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // There is no live publication to adopt. Leave missing-file
+                    // review and explicit restore available at the original name.
+                    if (local.LocalIdentity != null && Directory.Exists(pair.LocalPath))
+                    {
+                        if (item.Remote.DriveFileId is { } id &&
+                            await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, local.RelativePath) is null)
+                            await _stateStore.DeferDownloadAsync(pair.Id, new(id, local.RelativePath, NewDestination: true), ct);
+                        await _stateStore.DiscardPublicationAsync(pair.Id, local.RelativePath, local.LocalIdentity);
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
