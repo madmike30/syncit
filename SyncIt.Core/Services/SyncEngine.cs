@@ -1288,10 +1288,7 @@ public sealed partial class SyncEngine : ISyncEngine
         {
             if (ev.Kind == ChangeKind.Created)
             {
-                var parentRel = Path.GetDirectoryName(ev.RelativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
-                var parentId = parentRel.Length > 0
-                    ? await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, parentRel, ct)
-                    : pair.RemoteFolderId;
+                if (DelayWrite(ev)) return;
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, ev.RelativePath.Replace('/', Path.DirectorySeparatorChar), ct);
                 await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
                 await RememberFolderAsync(pair, ev.RelativePath);
@@ -1300,6 +1297,7 @@ public sealed partial class SyncEngine : ISyncEngine
             }
             else if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is not null)
             {
+                if (DelayWrite(ev)) return;
                 // Folder rename: create new folder path on Drive
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, ev.RelativePath.Replace('/', Path.DirectorySeparatorChar), ct);
                 await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
@@ -1390,9 +1388,11 @@ public sealed partial class SyncEngine : ISyncEngine
             // Also covers case-only renames ("report.pdf" -> "Report.pdf").
             var newName   = Path.GetFileName(ev.RelativePath);
             var newParent = Path.GetDirectoryName(ev.RelativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
+            if (DelayWrite(ev)) return;
             var newParentId = newParent.Length > 0
                 ? await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, newParent, ct)
                 : pair.RemoteFolderId;
+            if (DelayWrite(ev)) return;
             var moved = await _driveService.MoveFileAsync(movedBaseline.DriveFileId, newName, newParentId, ct);
 
             // Re-key baselines: remove the old path first (matters for case-only renames).
@@ -1419,7 +1419,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (!string.Equals(movedLocal.ContentHash, moved.Md5Checksum ?? movedBaseline.ContentHash, StringComparison.OrdinalIgnoreCase))
                 {
                     // Content also changed while renaming (e.g. save-as over): update in place.
-                    await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, moved.Id);
+                    await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, moved.Id, watcher: ev with { Kind = ChangeKind.Modified });
                 }
                 else
                 {
@@ -1433,7 +1433,7 @@ public sealed partial class SyncEngine : ISyncEngine
         else if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is not null)
         {
             // No known Drive identity at the old name. Never infer a delete from a later lookup.
-            await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct);
+            if (!await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, watcher: ev)) return;
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, ev.OldRelativePath);
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Local, ev.OldRelativePath);
             LogActivity(ActivityType.Renamed, ev.RelativePath, details: $"Renamed from {ev.OldRelativePath}");
@@ -1456,55 +1456,28 @@ public sealed partial class SyncEngine : ISyncEngine
                     var remoteFile = await _driveService.GetFileAsync(baseline.DriveFileId, ct);
                     if (remoteFile is not null && remoteFile.HeadRevisionId != baseline.DriveRevisionId)
                     {
-                        await ResolveConflictAsync(localRecord, remoteFile, ev.RelativePath, pair, ct);
+                        await ResolveConflictAsync(localRecord, remoteFile, ev.RelativePath, pair, ct, ev);
                         return;
                     }
                 }
             }
 
-            // No conflict — update Drive content (throttle with semaphore like uploads/downloads)
-            await _transferSlim.WaitAsync(ct);
-            try
-            {
-                var fileSize = new FileInfo(absolutePath).Length;
-                var progress = TransferTracker.Start(pair.Id, ev.RelativePath, TransferDirection.Upload, fileSize);
-                await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Syncing, ct);
-
-                var mimeType = MimeTypeFor(ev.RelativePath);
-                var updatingIdentity = VerifiedFileMove.ReadIdentity(absolutePath);
-                var updated  = await _driveService.UpdateFileAsync(baseline.DriveFileId, absolutePath, mimeType, progress, ct);
-                var updatedLocalMeta = new FileInfo(absolutePath);
-                await _stateStore.SaveTransferAsync(BuildRemoteRecord(pair.Id, ev.RelativePath, updated), new FileRecord
-                {
-                    SyncPairId   = pair.Id,
-                    Side         = SyncSide.Local,
-                    RelativePath = ev.RelativePath,
-                    LocalIdentity = updatingIdentity,
-                    SizeBytes    = updatedLocalMeta.Length,
-                    ModifiedUtc  = updatedLocalMeta.LastWriteTimeUtc,
-                    ContentHash  = updated.Md5Checksum,
-                });
-
-                TransferTracker.Complete(pair.Id, ev.RelativePath);
-                await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
-                Interlocked.Increment(ref _filesUploaded);
-                _metrics.RecordUpload(updatedLocalMeta.Length);
-                LogActivity(ActivityType.Upload, ev.RelativePath, updatedLocalMeta.Length);
-                _logger.LogInformation("Updated: {Path}", ev.RelativePath);
-            }
-            catch (Exception ex)
-            {
-                TransferTracker.Fail(pair.Id, ev.RelativePath, ex.Message);
-                await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Error);
-                throw;
-            }
-            finally { _transferSlim.Release(); }
+            // Existing files use the same guarded transfer slot as new files.
+            await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, baseline.DriveFileId, watcher: ev);
         }
         else
         {
-            // New file — upload
-            await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct); // manages semaphore internally
+            await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, watcher: ev);
         }
+    }
+
+    private bool DelayWrite(ChangeEvent? watcher)
+    {
+        if (!TransferBlocked() && (watcher is null || !IsHeld())) return false;
+        // Inventory and poll work retain their checkpoints. A watcher event
+        // has already left the queue, so replay it after the hold instead.
+        if (watcher != null) _changeQueue.Enqueue(watcher);
+        return true;
     }
 
     private async Task HandleLocalDeleteAsync(ChangeEvent ev, SyncPair pair, CancellationToken ct)
@@ -1872,15 +1845,16 @@ public sealed partial class SyncEngine : ISyncEngine
         return true;
     }
 
-    private async Task UploadLocalFileAsync(string absolutePath, string relativePath, SyncPair pair, CancellationToken ct,
-        string? existingDriveFileId = null, bool resolvingCopy = false)
+    private async Task<bool> UploadLocalFileAsync(string absolutePath, string relativePath, SyncPair pair, CancellationToken ct,
+        string? existingDriveFileId = null, bool resolvingCopy = false, ChangeEvent? watcher = null)
     {
-        if (!IOFile.Exists(absolutePath)) return;
+        if (!IOFile.Exists(absolutePath)) return false;
 
-        if (await IsBlockedMoveAsync(pair, relativePath, existingDriveFileId, ct, resolvingCopy)) return;
+        if (await IsBlockedMoveAsync(pair, relativePath, existingDriveFileId, ct, resolvingCopy)) return false;
+        if (DelayWrite(watcher)) return false;
         var fileName   = Path.GetFileName(relativePath);
         var parentRel  = Path.GetDirectoryName(relativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
-        var parentId   = parentRel.Length > 0
+        var parentId   = existingDriveFileId is null && parentRel.Length > 0
             ? await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, parentRel, ct)
             : pair.RemoteFolderId;
 
@@ -1892,7 +1866,7 @@ public sealed partial class SyncEngine : ISyncEngine
             var existingRemote = await _driveService.FindFileAsync(parentId, fileName, ct);
             if (existingRemote?.Id is not null)
             {
-                if (await IsBlockedMoveAsync(pair, relativePath, existingRemote.Id, ct)) return;
+                if (await IsBlockedMoveAsync(pair, relativePath, existingRemote.Id, ct)) return false;
                 var localHash = await HashHelper.ComputeMd5Async(absolutePath, ct);
                 var info = new FileInfo(absolutePath);
                 var localRecord = new FileRecord
@@ -1906,26 +1880,29 @@ public sealed partial class SyncEngine : ISyncEngine
                     await _stateStore.UpsertRecordAsync(BuildRemoteRecord(pair.Id, relativePath, existingRemote));
                     await SetOverlayAsync(relativePath, OverlaySyncState.Synced, ct);
                     _logger.LogInformation("Already on Drive (same content), not uploading again: {Path}", relativePath);
-                    return;
+                    return true;
                 }
                 _logger.LogInformation("Drive already has '{Path}' with different content; applying conflict rules instead of creating a copy.", relativePath);
-                await ResolveConflictAsync(localRecord, existingRemote, relativePath, pair, ct);
-                return;
+                await ResolveConflictAsync(localRecord, existingRemote, relativePath, pair, ct, watcher);
+                return false;
             }
         }
 
         await _transferSlim.WaitAsync(ct);
         try
         {
-            if (TransferBlocked()) return;
+            if (DelayWrite(watcher)) return false;
             var fileSize = new FileInfo(absolutePath).Length;
-            var progress = TransferTracker.Start(pair.Id, relativePath, TransferDirection.Upload, fileSize);
             await SetOverlayAsync(relativePath, OverlaySyncState.Syncing, ct);
 
             var mimeType   = MimeTypeFor(relativePath);
             // When the file already exists on Drive (e.g. a conflict found during the first sync),
             // update it in place. Creating a new file would leave two files with the same name on Drive.
             var uploadingIdentity = VerifiedFileMove.ReadIdentity(absolutePath);
+            ct.ThrowIfCancellationRequested();
+            if (DelayWrite(watcher) || pair.KeepsDriveItem(existingDriveFileId) ||
+                !_globFilter.IsIncluded(relativePath, pair)) return false;
+            var progress = TransferTracker.Start(pair.Id, relativePath, TransferDirection.Upload, fileSize);
             var uploaded   = existingDriveFileId is not null
                 ? await _driveService.UpdateFileAsync(existingDriveFileId, absolutePath, mimeType, progress, ct)
                 : await _driveService.UploadFileAsync(absolutePath, fileName, parentId, mimeType, progress, ct);
@@ -1947,7 +1924,8 @@ public sealed partial class SyncEngine : ISyncEngine
             Interlocked.Increment(ref _filesUploaded);
             _metrics.RecordUpload(localMeta.Length);
             LogActivity(ActivityType.Upload, relativePath, localMeta.Length);
-            _logger.LogInformation("Uploaded: {Path}", relativePath);
+            _logger.LogInformation(existingDriveFileId is null ? "Uploaded: {Path}" : "Updated: {Path}", relativePath);
+            return true;
         }
         catch (Exception ex)
         {
@@ -2569,7 +2547,7 @@ public sealed partial class SyncEngine : ISyncEngine
         Google.Apis.Drive.v3.Data.File remoteFile,
         string relativePath,
         SyncPair pair,
-        CancellationToken ct)
+        CancellationToken ct, ChangeEvent? watcher = null)
     {
         var remoteRecord = BuildRemoteRecord(pair.Id, relativePath, remoteFile);
         var baseline     = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath);
@@ -2605,7 +2583,7 @@ public sealed partial class SyncEngine : ISyncEngine
         switch (action.Outcome)
         {
             case ConflictOutcome.UseLocal:
-                await UploadLocalFileAsync(localAbsPath, relativePath, pair, ct, ExistingId(remoteFile));
+                if (!await UploadLocalFileAsync(localAbsPath, relativePath, pair, ct, ExistingId(remoteFile), watcher: watcher)) return;
                 break;
 
             case ConflictOutcome.UseRemote:
@@ -2641,7 +2619,7 @@ public sealed partial class SyncEngine : ISyncEngine
                     await ReportCollisionAsync(pair, relativePath, "A conflict copy changed. Drive was not updated. Review both files manually.");
                     return;
                 }
-                await UploadLocalFileAsync(localAbsPath, relativePath, pair, ct, driveId, resolvingCopy: true);
+                if (!await UploadLocalFileAsync(localAbsPath, relativePath, pair, ct, driveId, resolvingCopy: true, watcher: watcher)) return;
                 break;
 
             case ConflictOutcome.NoConflict:

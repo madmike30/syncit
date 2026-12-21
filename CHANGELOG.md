@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Share one upload and update path, recheck review holds after waiting for a transfer slot and replay paused watcher events.
 - Recheck the live Drive path and version after a Restore transfer and before publishing the staged file.
 - Reserve only the reviewed Drive ID, release its old name for reuse and resolve live ancestors before restoring.
 - Keep reviewed Drive IDs excluded through later renames and refresh a stale Restore review before writing to a new path.

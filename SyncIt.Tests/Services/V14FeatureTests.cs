@@ -431,6 +431,43 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task QueuedUpdate_DoesNotWriteDuringReviewAndReplaysOnce()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var path = Path.Combine(root.Path, "existing.txt");
+        File.WriteAllText(path, "edited");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "existing.txt", DriveFileId = "id" });
+        h.Drive.Setup(d => d.UpdateFileAsync("id", path, It.IsAny<string>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DriveFile { Id = "id", Name = "existing.txt", MimeType = "text/plain" });
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var slots = (SemaphoreSlim)typeof(SyncEngine).GetField("_transferSlim", flags)!.GetValue(h.Engine)!;
+        var queue = (IChangeQueue)typeof(SyncEngine).GetField("_changeQueue", flags)!.GetValue(h.Engine)!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        for (int i = 0; i < 3; i++) await slots.WaitAsync(ct);
+        var ev = new ChangeEvent { SyncPairId = h.Pair.Id, RelativePath = "existing.txt", Kind = ChangeKind.Modified };
+        var work = Invoke(h.Engine, "HandleLocalChangeAsync", ev, h.Pair, ct);
+        await Task.Delay(100, ct);
+        work.IsCompleted.Should().BeFalse();
+        h.Del.SetupGet(d => d.FrozenCount).Returns(1);
+        slots.Release(3);
+        await work;
+        h.Drive.VerifyNoOtherCalls();
+        h.Del.SetupGet(d => d.FrozenCount).Returns(0);
+        await foreach (var retry in queue.ReadAllAsync(ct))
+        {
+            await Invoke(h.Engine, "HandleLocalChangeAsync", retry, h.Pair, ct);
+            break;
+        }
+        h.Drive.Verify(d => d.UpdateFileAsync("id", path, It.IsAny<string>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()), Times.Once);
+        (queue.PendingCount + queue.ReadyCount).Should().Be(0);
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
     public async Task LastDownloadPausedForReview_RetriesSamePageOnResume()
     {
         using var root = new TempDirectory();
@@ -968,7 +1005,7 @@ public sealed class V14FeatureTests
             await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Modified,
                 RelativePath = "new.txt" }, h.Pair, CancellationToken.None);
             await Invoke(h.Engine, "HandleBothExistAsync", "new.txt", target, file, h.Pair, CancellationToken.None);
-            await Invoke(h.Engine, "UploadLocalFileAsync", source, "old.txt", h.Pair, CancellationToken.None, "id", false);
+            await Invoke(h.Engine, "UploadLocalFileAsync", source, "old.txt", h.Pair, CancellationToken.None, "id", false, null);
             (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
             File.ReadAllText(target).Should().Be("new draft");
             File.ReadAllText(source).Should().Be("original");

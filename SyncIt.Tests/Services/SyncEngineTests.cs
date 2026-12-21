@@ -662,6 +662,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _pair.LocalPath = root.Path;
         _config.LocalTrashPath = Path.Combine(root.Path, "test-trash");
         const string relative = "draft.txt", copy = "draft.conflict.txt";
+        _mockGlobFilter.Setup(f => f.IsIncluded(relative, _pair)).Returns(true);
         var path = Path.Combine(root.Path, relative);
         var alternate = Path.Combine(root.Path, copy);
         await File.WriteAllTextAsync(path, "mine");
@@ -685,7 +686,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
             .ReturnsAsync(new Google.Apis.Drive.v3.Data.File { Id = "id", Md5Checksum = local.ContentHash });
         var handler = typeof(SyncEngine).GetMethod("ResolveConflictAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        await (Task)handler.Invoke(_engine, [local, file, relative, _pair, CancellationToken.None])!;
+        await (Task)handler.Invoke(_engine, [local, file, relative, _pair, CancellationToken.None, null])!;
         _mockDrive.Verify(d => d.UpdateFileAsync("id", path, It.IsAny<string>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()),
             !collision && outcome == ConflictOutcome.KeepBoth ? Times.Once() : Times.Never());
         if (outcome == ConflictOutcome.KeepBoth)
