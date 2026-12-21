@@ -11,6 +11,7 @@ namespace SyncIt.Tests.Services;
 
 public sealed class SyncEngineTests : IAsyncLifetime
 {
+    private readonly Mock<IActivityLog> _activity = new();
     private SyncEngine _engine = null!;
     private SyncPair _pair = null!;
     private SyncConfig _config = null!;
@@ -45,7 +46,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
             _pair, _config, _mockDrive.Object, _mockStateStore.Object,
             _mockConflictResolver.Object, _mockDeletionCoordinator.Object,
             _mockGlobFilter.Object, _mockChangeQueue.Object, safetyValidator,
-            atomicWriter, NullLogger<SyncEngine>.Instance);
+            atomicWriter, NullLogger<SyncEngine>.Instance, activityLog: _activity.Object);
     }
 
     public Task DisposeAsync()
@@ -271,6 +272,47 @@ public sealed class SyncEngineTests : IAsyncLifetime
         }
         writer.IsInProgress(path).Should().BeFalse();
         File.ReadAllText(path).Should().Be("mine");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExpiredCheckpoint_ReportsLegacyExportOrRefreshesVerifiedCopyBeforeAdvancing(bool proven)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.SelectedSubfolders.Clear();
+        _config.LocalTrashPath = Path.Combine(root.Path, "test-trash");
+        const string relative = "report.docx";
+        var path = Path.Combine(root.Path, relative);
+        await File.WriteAllTextAsync(path, "old");
+        var doc = new Google.Apis.Drive.v3.Data.File
+        {
+            Id = "doc", Name = "report", MimeType = GoogleDocExportMap.DocMime, HeadRevisionId = "2"
+        };
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
+            .ReturnsAsync(new FileRecord { DriveFileId = doc.Id, DriveRevisionId = "1", MimeType = doc.MimeType });
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative))
+            .ReturnsAsync(new FileRecord { DriveFileId = proven ? doc.Id : null, ContentHash = await HashHelper.ComputeMd5Async(path) });
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");
+        _mockDrive.Setup(d => d.ListChangesAsync("old", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Google.GoogleApiException("drive", "Page token expired") { HttpStatusCode = System.Net.HttpStatusCode.Gone });
+        _mockDrive.Setup(d => d.GetStartPageTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("fresh");
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(ListFilesWithPaths((doc, "report")));
+        _mockDrive.Setup(d => d.ExportGoogleDocAsync("doc", It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.Write("new"u8)).Returns(Task.CompletedTask);
+        bool notice = false, completed = false;
+        _activity.Setup(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error &&
+                r.RelativePath == relative && r.Details!.Contains("Rename")), It.IsAny<CancellationToken>()))
+            .Callback(() => notice = true).Returns(Task.CompletedTask);
+        _mockStateStore.Setup(s => s.SavePageTokenAsync(_pair.Id, "fresh"))
+            .Callback(() => completed = proven ? File.ReadAllText(path) == "new" : notice).Returns(Task.CompletedTask);
+        await _engine.TriggerSyncAsync(CancellationToken.None);
+        completed.Should().BeTrue();
+        notice.Should().Be(!proven);
+        File.ReadAllText(path).Should().Be(proven ? "new" : "old");
     }
 
     [Theory]

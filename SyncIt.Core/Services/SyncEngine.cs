@@ -1789,9 +1789,21 @@ public sealed partial class SyncEngine : ISyncEngine
         // document. Only a successful export establishes ownership. Preserve existing history.
         if (GoogleDocExportMap.TryGetExport(remoteFile.MimeType, pair, out _, out _))
         {
+            if (!pair.ExportGoogleDocs || !SyncModePolicy.AllowsDownload(pair)) return;
             var known = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath);
-            if (known is null || known.IsDeleted || known.DriveFileId != remoteFile.Id)
+            if (known is null || known.IsDeleted || known.DriveFileId != remoteFile.Id ||
+                !await IsUnchangedExportAsync(pair, relativePath, localAbsPath, remoteFile.Id, ct))
+            {
                 await ReportOccupiedExportAsync(pair, relativePath);
+                return;
+            }
+
+            // An expired checkpoint can hide a Drive edit. Refresh verified exports
+            // unless the listing confirms the same revision or modification time.
+            var unchanged = !string.IsNullOrEmpty(remoteFile.HeadRevisionId)
+                ? known.DriveRevisionId == remoteFile.HeadRevisionId
+                : remoteFile.ModifiedTimeDateTimeOffset?.UtcDateTime == known.ModifiedUtc;
+            if (!unchanged) await DownloadRemoteFileAsync(remoteFile, relativePath, pair, ct);
             return;
         }
 
