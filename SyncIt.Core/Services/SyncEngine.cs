@@ -1576,8 +1576,18 @@ public sealed partial class SyncEngine : ISyncEngine
     private async Task<bool> IsBlockedMoveAsync(SyncPair pair, string path, string? driveId, CancellationToken ct)
     {
         var pending = await _stateStore.DeferredDownloadsAsync(pair.Id, ct);
-        if (pending?.Any(item => item.NewDestination &&
-            (item.DriveId == driveId || PathKey.Comparer.Equals(item.Path, path))) != true) return false;
+        var held = pending?.Any(item => item.NewDestination &&
+            (item.DriveId == driveId || PathKey.Comparer.Equals(item.Path, path))) == true;
+        if (!held)
+        {
+            // A watcher or startup comparison may discover a move before Changes
+            // delivers it. Match the ID against its original name before treating
+            // identical bytes as a baseline or applying any conflict preference.
+            if (driveId is null ||
+                await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, driveId) is not { IsDeleted: false } known ||
+                PathKey.Comparer.Equals(known.RelativePath, path)) return false;
+            await _stateStore.DeferDownloadAsync(pair.Id, new(driveId, path, NewDestination: true), ct);
+        }
         await ReportCollisionAsync(pair, path, "Upload paused. Move the conflicting local file aside to finish the Drive download.");
         return true;
     }
@@ -1757,6 +1767,8 @@ public sealed partial class SyncEngine : ISyncEngine
         }
 
         if (file.MimeType == "application/vnd.google-apps.folder" && Directory.Exists(path)) return;
+        if (file.Id is not null)
+            await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, relativePath, NewDestination: true), ct);
         if (GoogleDocExportMap.IsGoogleDoc(file.MimeType))
             await ReportOccupiedExportAsync(pair, relativePath);
         else

@@ -304,6 +304,9 @@ public sealed class SyncEngineTests : IAsyncLifetime
         var dispatch = typeof(SyncEngine).GetMethod("DownloadNewRemoteItemAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         await (Task)dispatch.Invoke(_engine, [file, relative, _pair, CancellationToken.None])!;
+        _mockStateStore.Verify(s => s.DeferDownloadAsync(_pair.Id,
+            It.Is<DeferredDownload>(x => x.NewDestination && x.Path == relative && x.DriveId == "id"),
+            It.IsAny<CancellationToken>()), Times.Once);
         File.ReadAllText(path).Should().Be("mine");
         _mockStateStore.Verify(s => s.UpsertRecordAsync(It.IsAny<FileRecord>()), Times.Never);
         _activity.Verify(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error &&

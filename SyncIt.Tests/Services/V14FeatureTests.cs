@@ -479,6 +479,61 @@ public sealed class V14FeatureTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task LateDraft_PreventsWatcherUploadAfterInventory(bool duringTransfer)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path, p => p.ConflictPolicy.Resolution = ConflictResolution.PreferLocal);
+        var target = Path.Combine(root.Path, "new.txt");
+        var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain" };
+        if (!duringTransfer) File.WriteAllText(target, "late");
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) =>
+            {
+                File.WriteAllText(target, "late");
+                stream.Write("new"u8);
+            }).Returns(Task.CompletedTask);
+        await Invoke(h.Engine, "DownloadNewRemoteItemAsync", file, file.Name, h.Pair, CancellationToken.None);
+        File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddMinutes(-1));
+        await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Created,
+            RelativePath = file.Name }, h.Pair, CancellationToken.None);
+        h.Drive.Invocations.Should().NotContain(x => x.Method.Name != "DownloadFileAsync");
+        File.ReadAllText(target).Should().Be("late");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
+        await h.Engine.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task PrePollMove_HoldsIdentityBeforeComparisonOrUpload(bool scan, bool matching)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var target = Path.Combine(root.Path, "new.txt");
+        File.WriteAllText(target, "independent");
+        File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddMinutes(-1));
+        var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain",
+            Md5Checksum = matching ? await HashHelper.ComputeMd5Async(target) : "other" };
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "old.txt", DriveFileId = file.Id, ContentHash = file.Md5Checksum });
+        h.Drive.Setup(d => d.FindFileAsync(h.Pair.RemoteFolderId, file.Name, It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        if (scan)
+            await Invoke(h.Engine, "HandleBothExistAsync", file.Name, target, file, h.Pair, CancellationToken.None);
+        else
+            await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Modified,
+                RelativePath = file.Name }, h.Pair, CancellationToken.None);
+        h.Drive.Invocations.Should().NotContain(x => x.Method.Name != "FindFileAsync");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination && x.Path == file.Name);
+        (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, file.Name)).Should().BeNull();
+        File.ReadAllText(target).Should().Be("independent");
+        await h.Engine.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task RemoteIdentity_CannotClaimIndependentMatchingDestination(bool moved)
     {
         using var temp = new TempDirectory();
