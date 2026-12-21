@@ -40,8 +40,9 @@ public sealed class AtomicFileWriter
         string      targetPath,
         string?     expectedMd5,
         DateTime?   setModifiedTime,
-        CancellationToken ct = default, bool overwrite = true)
+        CancellationToken ct = default, bool overwrite = true, Func<Task>? beforeCreate = null)
     {
+        if (beforeCreate != null && overwrite) throw new ArgumentException("Guarded writes must be create-only.");
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
 
         using var parent = PinnedDirectory.Open(Path.GetDirectoryName(targetPath)!);
@@ -80,7 +81,9 @@ public sealed class AtomicFileWriter
             if (setModifiedTime.HasValue)
                 File.SetLastWriteTimeUtc(tempPath, setModifiedTime.Value);
 
-            // Atomic rename — NTFS guarantees this is seen as a single operation
+            // Stage and verify first. A guarded refresh moves the verified old version aside
+            // and then creates exclusively, so an intervening save always wins.
+            if (beforeCreate != null) await beforeCreate();
             File.Move(tempPath, targetPath, overwrite);
 
             // Set cooldown window — FSW events arriving within 5 seconds are suppressed

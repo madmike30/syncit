@@ -316,28 +316,40 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task WorkspaceEdit_UpdatesOnlyUnchangedProvenExport(bool modified)
+    [InlineData("before")]
+    [InlineData("during")]
+    [InlineData("unchanged")]
+    [InlineData("readonly")]
+    public async Task WorkspaceEdit_UpdatesOnlyUnchangedProvenExport(string scenario)
     {
         using var root = new TempDirectory();
         _pair.LocalPath = root.Path;
+        _config.LocalTrashPath = Path.Combine(root.Path, "test-trash");
         const string relative = "doc.docx";
         var path = Path.Combine(root.Path, relative);
         await File.WriteAllTextAsync(path, "old");
         var local = new FileRecord { DriveFileId = "id", SizeBytes = 3,
             ModifiedUtc = File.GetLastWriteTimeUtc(path), ContentHash = await HashHelper.ComputeMd5Async(path) };
-        if (modified) await File.WriteAllTextAsync(path, "own");
+        var modified = scenario is "before" or "during";
+        if (scenario == "before") await File.WriteAllTextAsync(path, "own");
+        if (scenario == "readonly") File.SetAttributes(path, FileAttributes.ReadOnly);
         _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
             .ReturnsAsync(new FileRecord { DriveFileId = "id", MimeType = GoogleDocExportMap.DocMime });
         _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative)).ReturnsAsync(local);
         var doc = new Google.Apis.Drive.v3.Data.File { Id = "id", Name = "doc", MimeType = GoogleDocExportMap.DocMime };
         _mockDrive.Setup(d => d.ExportGoogleDocAsync("id", It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
-            .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.Write("new"u8)).Returns(Task.CompletedTask);
+            .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) =>
+            {
+                stream.Write("new"u8);
+                if (scenario == "during") File.WriteAllText(path, "own");
+            }).Returns(Task.CompletedTask);
         var handler = typeof(SyncEngine).GetMethod("HandleRemoteChangeAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         await (Task)handler.Invoke(_engine, [doc, relative, _pair, CancellationToken.None])!;
         File.ReadAllText(path).Should().Be(modified ? "own" : "new");
+        if (!modified)
+            File.ReadAllText(Directory.GetFiles(_config.LocalTrashPath, relative, SearchOption.AllDirectories).Single())
+                .Should().Be("old");
     }
 
     [Fact]

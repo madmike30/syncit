@@ -1656,20 +1656,34 @@ public sealed partial class SyncEngine : ISyncEngine
                 ms.Position = 0;
                 expectedMd5 = HashHelper.ComputeMd5(ms);
                 ms.Position = 0;
-                // Check again after the network wait, including conflict-resolution downloads.
-                var replaceExport = !restore && Path.Exists(outputPath);
-                if (replaceExport)
+                async Task PreservePreviousAsync()
                 {
-                    if (!await IsUnchangedExportAsync(pair, relativePath, outputPath, file.Id, ct))
-                    {
-                        TransferTracker.Fail(pair.Id, relativePath, "Export destination changed.");
-                        await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
-                        await ReportOccupiedExportAsync(pair, relativePath);
-                        return;
-                    }
-                    ExportedFiles.ClearReadOnly(outputPath);
+                    var previous = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath);
+                    if (previous is not { IsDeleted: false, ContentHash.Length: > 0 } ||
+                        previous.DriveFileId != file.Id || string.IsNullOrEmpty(file.Id))
+                        throw new ExportCollisionException();
+
+                    var trash = new LocalTrashManager(_config.LocalTrashPath,
+                        Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalTrashManager>.Instance);
+                    if (!trash.IsSameVolume(outputPath) ||
+                        await trash.MoveVerifiedAsync(pair.Id, outputPath, relativePath, previous.ContentHash,
+                            move => _atomicWriter.CommitMove(outputPath, null, move), ct) is null)
+                        throw new ExportCollisionException();
                 }
-                await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct, overwrite: replaceExport);
+
+                try
+                {
+                    await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime,
+                        ct, overwrite: false, beforeCreate: !restore && Path.Exists(outputPath) ? PreservePreviousAsync : null);
+                }
+                catch (IOException ex) when (!restore && (ex is ExportCollisionException ||
+                    ex.HResult == unchecked((int)0x80070050) || ex.HResult == unchecked((int)0x800700B7)))
+                {
+                    TransferTracker.Fail(pair.Id, relativePath, "Export destination changed.");
+                    await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
+                    await ReportOccupiedExportAsync(pair, relativePath);
+                    return;
+                }
                 if (pair.ExportReadOnly) ExportedFiles.MarkReadOnly(outputPath);
             }
             else if (totalBytes > 5 * 1024 * 1024)
@@ -1735,6 +1749,8 @@ public sealed partial class SyncEngine : ISyncEngine
     // -------------------------------------------------------------------------
     // Conflict resolution
     // -------------------------------------------------------------------------
+
+    private sealed class ExportCollisionException : IOException;
 
     private async Task<bool> IsUnchangedExportAsync(SyncPair pair, string relativePath, string path,
         string? driveId, CancellationToken ct)

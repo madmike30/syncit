@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Protect concurrent local saves during Workspace refresh. Stage the new export, move only verified prior bytes to local trash, and never overwrite a replacement.
 - Bind new local Workspace exports to source ID and byte checksum. Keep legacy exports intact on Drive edits or removal.
 - Preserve unrelated local files across Workspace export collisions, restarts and rescans.
 - Reset cloud exclusions when a pair changes scope. Report occupied Workspace exports without blocking later Drive changes or replacing local files.
