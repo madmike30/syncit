@@ -21,7 +21,11 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
     private readonly IActivityLog? _activityLog;
     private readonly ILogger<DeletionCoordinator> _logger;
 
-    // Raised when deletions are frozen — SyncWorker forwards this to IPC
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly GlobFilter _filter = new();
+    private volatile int _frozenCount;
+    public int FrozenCount => _frozenCount;
+
     public event Action<string, IReadOnlyList<DeletionRecord>>? DeletionFreezeTriggered;
 
     public DeletionCoordinator(
@@ -53,23 +57,39 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
     {
         if (pendingDeletions.Count == 0) return false;
 
+        await _gate.WaitAsync(ct);
+        bool frozen;
+        try
+        {
+            if (pendingDeletions.Any(d => d.TriggerReason == "MissingAtStartup"))
+                await _journal.FreezeAllPendingAsync(pair.Id, ct);
+            var active = await _journal.ActivePathsAsync(pair.Id, ct);
+            var fresh = pendingDeletions.Where(d => d.SyncPairId == pair.Id &&
+                _filter.IsIncluded(d.RelativePath, pair) && active.Add($"{(int)d.Side}:{d.RelativePath}")).ToArray();
+            frozen = fresh.Length == 0
+                ? await _journal.CountPendingAsync(pair.Id, ct) > await _journal.CountActivePendingAsync(pair.Id, ct)
+                : await QueueAsync(pair, fresh, ct);
+        }
+        finally { _gate.Release(); }
+        if (frozen) await RenotifyFrozenAsync(pair.Id, ct);
+        return frozen;
+    }
+
+    private async Task<bool> QueueAsync(SyncPair pair, DeletionRecord[] pendingDeletions, CancellationToken ct)
+    {
         var validation = await _validator.ValidateAsync(pair, pendingDeletions, ct);
 
-        if (validation.ShouldFreeze)
+        if (validation.ShouldFreeze || FrozenCount > 0 ||
+            validation.ApprovedDeletions.Any(d => d.TriggerReason is "MissingAtStartup" or "FolderDeletedLocally"))
         {
             // Retroactively freeze ALL existing Pending deletions for this pair
             var retroFrozen = await _journal.FreezeAllPendingAsync(pair.Id, ct);
             if (retroFrozen > 0)
                 _logger.LogWarning("Retroactively froze {Count} existing pending deletions for pair {PairId}.", retroFrozen, pair.Id);
 
-            // Mark new deletions as Frozen in journal
-            foreach (var del in validation.ApprovedDeletions)
-            {
-                var frozen = del with { Status = DeletionStatus.Frozen };
-                await _journal.RecordAsync(frozen, ct);
-            }
-
-            DeletionFreezeTriggered?.Invoke(pair.Id, validation.ApprovedDeletions);
+            await _journal.RecordBatchAsync(validation.ApprovedDeletions.Select(del =>
+                del with { Status = DeletionStatus.Frozen }), ct);
+            _frozenCount = await _journal.CountPendingAsync(pair.Id, ct);
             _logger.LogWarning("Deletion freeze for pair {PairId}: {Count} new files frozen.", pair.Id, validation.ApprovedDeletions.Count);
             return true;
         }
@@ -93,6 +113,18 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
 
     public async Task ExecuteApprovedAsync(SyncPair pair, CancellationToken ct = default)
     {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (await _journal.CountPendingAsync(pair.Id, ct) != await _journal.CountActivePendingAsync(pair.Id, ct))
+                return;
+            await ExecuteReadyAsync(pair, ct);
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task ExecuteReadyAsync(SyncPair pair, CancellationToken ct)
+    {
         // Tick grace cycles for all pending deletions — items reaching 0 execute below
         await _journal.DecrementAllPendingGraceCyclesAsync(pair.Id, ct);
 
@@ -107,6 +139,13 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
             var record = del; // local var so ExecuteSingleDeletionAsync can update TrashPath
             try
             {
+                if (!_filter.IsIncluded(del.RelativePath, pair) ||
+                    (del.Side == SyncSide.Remote && !await StillMissingAsync(del, pair, ct)) ||
+                    (del.Side == SyncSide.Local && !await SafeToTrashLocalAsync(del, pair, ct)))
+                {
+                    await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Cancelled, ct: ct);
+                    continue;
+                }
                 record = await ExecuteSingleDeletionAsync(record, pair, ct);
                 await _journal.UpdateStatusAsync(record.Id, DeletionStatus.Executed, DateTime.UtcNow, record.TrashPath, ct: ct);
                 await _stateStore.MarkDeletedAsync(record.SyncPairId, record.Side, record.RelativePath);
@@ -124,11 +163,11 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
                     "Executed deletion: '{Path}' (side={Side}, trigger={Reason})",
                     record.RelativePath, record.Side, record.TriggerReason);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                // grace_cycles goes more negative each cycle (-1, -2, -3...).
-                // After 3 failed attempts, give up and cancel the deletion.
-                if (del.GraceCyclesRemaining <= -3)
+                var attempts = await _journal.RecordFailureAsync(del.Id, ct);
+                if (attempts >= 3)
                 {
                     _logger.LogError(ex,
                         "Deletion of '{Path}' failed 3 times — cancelling permanently.",
@@ -139,50 +178,76 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
                 {
                     _logger.LogWarning(ex,
                         "Failed to execute deletion of '{Path}' (attempt {N}/3). Will retry next cycle.",
-                        record.RelativePath, Math.Abs(del.GraceCyclesRemaining));
-                    // Leave as Pending — DecrementAllPendingGraceCyclesAsync will tick it down further
+                        record.RelativePath, attempts);
                 }
             }
         }
     }
 
-    public async Task ApproveFrozenAsync(string syncPairId, CancellationToken ct = default)
+    private async Task<bool> SafeToTrashLocalAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
     {
-        var frozen = new List<DeletionRecord>();
-        await foreach (var del in _journal.GetFrozenAsync(syncPairId, ct))
-            frozen.Add(del);
+        if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair) || string.IsNullOrEmpty(del.DriveFileId)) return false;
+        var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
+        // A missing response may mean lost permissions. Require explicit trash metadata.
+        if (remote?.Trashed != true || remote.Id != del.DriveFileId) return false;
+        var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
+        if (baseline is null || baseline.IsDeleted) return false;
+        var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
+        return FastChangeDetector.CheckLocalFile(path, baseline) == ChangeResult.Unchanged &&
+            (baseline.ContentHash is null ||
+             string.Equals(await HashHelper.ComputeMd5Async(path, ct), baseline.ContentHash, StringComparison.OrdinalIgnoreCase));
+    }
 
-        foreach (var del in frozen)
+    private async Task<bool> StillMissingAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(del.DriveFileId) || !Directory.Exists(pair.LocalPath) ||
+            !SyncModePolicy.PropagatesLocalDeletes(pair)) return false;
+        var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
+        try { File.GetAttributes(path); return false; }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
+        if (remote is null || remote.Trashed == true || remote.Id != del.DriveFileId) return false;
+        var relative = await _driveService.GetRelativePathAsync(del.DriveFileId, pair.RemoteFolderId, ct);
+        if (!string.Equals(relative, del.RelativePath, StringComparison.OrdinalIgnoreCase)) return false;
+        if (del.TriggerReason == "FolderDeletedLocally")
         {
-            // Unfreeze with grace_cycles=0 so they execute on the next cycle
-            await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Pending, resetGraceCycles: true, ct: ct);
-            _logger.LogInformation("User approved frozen deletion: '{Path}'", del.RelativePath);
+            // Never trash a folder that still contains items, including untracked children.
+            await foreach (var child in _driveService.ListFilesAsync(del.DriveFileId, ct))
+                return false;
+            return true;
         }
+        var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
+        return baseline is { IsDeleted: false } && baseline.DriveFileId == del.DriveFileId &&
+            baseline.ModifiedUtc == del.ModifiedUtc && remote.ModifiedTimeDateTimeOffset?.UtcDateTime == del.ModifiedUtc;
+    }
+
+    public async Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            await _journal.ResolveAsync(pairId, ids, approve, ct);
+            _frozenCount = await _journal.CountPendingAsync(pairId, ct) - await _journal.CountActivePendingAsync(pairId, ct);
+        }
+        finally { _gate.Release(); }
     }
 
     public async Task RenotifyFrozenAsync(string syncPairId, CancellationToken ct = default)
     {
         var frozen = new List<DeletionRecord>();
-        await foreach (var del in _journal.GetFrozenAsync(syncPairId, ct))
-            frozen.Add(del);
-
+        await _gate.WaitAsync(ct);
+        try
+        {
+            await foreach (var del in _journal.GetFrozenAsync(syncPairId, ct))
+                frozen.Add(del);
+            _frozenCount = frozen.Count;
+        }
+        finally { _gate.Release(); }
         if (frozen.Count > 0)
         {
             _logger.LogWarning("Re-notifying about {Count} frozen deletions from previous session for pair {PairId}.", frozen.Count, syncPairId);
             DeletionFreezeTriggered?.Invoke(syncPairId, frozen);
-        }
-    }
-
-    public async Task CancelFrozenAsync(string syncPairId, CancellationToken ct = default)
-    {
-        var frozen = new List<DeletionRecord>();
-        await foreach (var del in _journal.GetFrozenAsync(syncPairId, ct))
-            frozen.Add(del);
-
-        foreach (var del in frozen)
-        {
-            await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Cancelled, ct: ct);
-            _logger.LogInformation("User cancelled frozen deletion: '{Path}'", del.RelativePath);
         }
     }
 
@@ -194,22 +259,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
     {
         if (del.Side == SyncSide.Remote)
         {
-            // Propagate local delete to Drive → Trash (NOT permanent delete)
-            if (del.DriveFileId is not null)
-            {
-                await _driveService.TrashFileAsync(del.DriveFileId, ct);
-                _logger.LogInformation("Trashed Drive file {FileId} ('{Path}')", del.DriveFileId, del.RelativePath);
-            }
-            else
-            {
-                // No DriveFileId means we can't find the remote file to trash.
-                // This can happen if the file was never fully synced. Skip gracefully
-                // but log as error so it's visible.
-                _logger.LogError(
-                    "Cannot trash Drive file for '{Path}': no DriveFileId in deletion record. " +
-                    "The remote file may not have been synced. Marking as executed to clear the queue.",
-                    del.RelativePath);
-            }
+            await _driveService.TrashFileAsync(del.DriveFileId!, ct);
         }
         else
         {

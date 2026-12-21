@@ -40,7 +40,7 @@ public sealed class AtomicFileWriter
         string      targetPath,
         string?     expectedMd5,
         DateTime?   setModifiedTime,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool overwrite = true)
     {
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
 
@@ -81,7 +81,7 @@ public sealed class AtomicFileWriter
                 File.SetLastWriteTimeUtc(tempPath, setModifiedTime.Value);
 
             // Atomic rename — NTFS guarantees this is seen as a single operation
-            File.Move(tempPath, targetPath, overwrite: true);
+            File.Move(tempPath, targetPath, overwrite);
 
             // Set cooldown window — FSW events arriving within 5 seconds are suppressed
             var cooldownExpiry = DateTimeOffset.UtcNow.Add(CooldownWindow);
@@ -117,7 +117,7 @@ public sealed class AtomicFileWriter
         string      targetPath,
         string?     expectedMd5,
         DateTime?   setModifiedTime,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool overwrite = true)
     {
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
 
@@ -155,7 +155,7 @@ public sealed class AtomicFileWriter
             if (setModifiedTime.HasValue)
                 File.SetLastWriteTimeUtc(tempPath, setModifiedTime.Value);
 
-            File.Move(tempPath, targetPath, overwrite: true);
+            File.Move(tempPath, targetPath, overwrite);
 
             _recentWrites[targetPath] = DateTimeOffset.UtcNow.Add(CooldownWindow);
             _logger.LogDebug("Atomically wrote {Path} (streamed)", targetPath);

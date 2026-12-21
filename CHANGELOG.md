@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+- Hold missing startup files for one review per pair. Show the frozen count, affected folders, individual targets and sizes. Keep unselected items on hold.
+- Support literal cloud-only exclusions, restoring missing files without overwriting a new local copy, and confirming a specific reviewed selection.
+- Recheck file identity and local state before trash operations. Freeze batches affecting at least three items and 20% of the local baseline. Persist failure counts and stop after three attempts.
+- Save Drive checkpoints after processing changes. Share remote inventory across preview, initial sync and reconciliation. Show duplicate names in the metadata preview.
+- Launch the installed copy from both Windows shortcuts instead of a potentially stale publish directory.
+
 ## 1.4.5 - 2026-10-25
 - Fixed: the installed 1.4.4 could still hang on a normal close. Unhooking Windows power/network events now runs in the background (it can block on the system-events thread), and the forced-exit fallback no longer waits on logging.
 

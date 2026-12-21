@@ -1,109 +1,120 @@
-using System.Runtime.Versioning;
 using SyncIt.Core.Models;
 
 namespace SyncIt.App.Forms;
 
-/// <summary>
-/// Shown when the deletion safety threshold is exceeded.
-/// Lists the files that would be deleted and asks the user to approve or cancel.
-///
-/// DialogResult.Yes   = user approved → deletions proceed
-/// DialogResult.No    = user cancelled → deletions are permanently cancelled for this batch
-/// </summary>
-[SupportedOSPlatform("windows")]
-public sealed class DeletionWarningForm : Form
+internal enum ReviewAction { Hold, Keep, Restore, Trash }
+
+internal sealed class DeletionWarningForm : Form
 {
-    public DeletionWarningForm(string syncPairId, SyncStatus? status)
+    private readonly ListView _files = new() { Dock = DockStyle.Fill, View = View.Details,
+        CheckBoxes = true, FullRowSelect = true, HideSelection = false };
+    internal ReviewAction Decision { get; private set; }
+    private readonly HashSet<DeletionRecord> _selected = new();
+    internal DeletionRecord[] Selection => _selected.ToArray();
+
+    internal DeletionWarningForm(string account, IReadOnlyList<DeletionRecord> records)
     {
-        Text            = "SyncIt — Deletion Safety Warning";
-        Size            = new Size(600, 500);
-        StartPosition   = FormStartPosition.CenterScreen;
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox     = false;
-
-        var layout = new TableLayoutPanel
-        {
-            Dock        = DockStyle.Fill,
-            ColumnCount = 1,
-            Padding     = new Padding(16),
-            RowCount    = 4,
-        };
-
-        // Warning header
-        layout.Controls.Add(new Label
-        {
-            Text      = "⚠ Deletion Safety Warning",
-            Font      = new Font("Segoe UI", 14, FontStyle.Bold),
-            ForeColor = Color.DarkOrange,
-            AutoSize  = true,
-        });
-
-        layout.Controls.Add(new Label
-        {
-            Text = "SyncIt detected that more files than expected would be deleted in one sync cycle. " +
-                   "This could indicate a misconfigured sync folder, accidental deletion, or a sync error.\n\n" +
-                   "Review the files below and decide whether to proceed.",
-            AutoSize  = true,
-            MaximumSize = new Size(550, 0),
-        });
-
-        // File list
-        var listBox = new ListBox
-        {
-            Dock           = DockStyle.Fill,
-            SelectionMode  = SelectionMode.None,
-            Height         = 200,
-            Font           = new Font("Consolas", 9),
-            ScrollAlwaysVisible = true,
-        };
-
-        // Populate from status
-        if (status?.PairStatuses.FirstOrDefault(p => p.SyncPairId == syncPairId) is { } pairStatus)
-            listBox.Items.Add($"[{pairStatus.PendingDeletions} files — see delete-journal.db for full list]");
-        else
-            listBox.Items.Add("(File list unavailable — check delete-journal.db)");
-
-        layout.Controls.Add(listBox);
-
-        // Buttons
-        var buttonPanel = new FlowLayoutPanel
-        {
-            FlowDirection = FlowDirection.RightToLeft,
-            Dock          = DockStyle.Fill,
-            Padding       = new Padding(0, 8, 0, 0),
-        };
-
-        var cancelBtn = new Button
-        {
-            Text         = "Cancel Deletions (Safe)",
-            DialogResult = DialogResult.No,
-            Width        = 180,
-            BackColor    = Color.FromArgb(0, 120, 215),
-            ForeColor    = Color.White,
-            FlatStyle    = FlatStyle.Flat,
-        };
-
-        var approveBtn = new Button
-        {
-            Text         = "Approve — Delete These Files",
-            DialogResult = DialogResult.Yes,
-            Width        = 200,
-            BackColor    = Color.DarkRed,
-            ForeColor    = Color.White,
-            FlatStyle    = FlatStyle.Flat,
-        };
-
-        buttonPanel.Controls.Add(approveBtn);
-        buttonPanel.Controls.Add(cancelBtn);
-        layout.Controls.Add(buttonPanel);
-
+        Text = "SyncIt — Safety review";
+        ClientSize = new Size(800, 540);
+        MinimumSize = new Size(760, 500);
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = new Font("Segoe UI", 10);
+        Padding = new Padding(20);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foreach (var height in new[] { 44, 54, 0, 40, 50 })
+            layout.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
         Controls.Add(layout);
-
-        // Default to Cancel (safe)
-        AcceptButton = cancelBtn;
-        CancelButton = cancelBtn;
+        layout.Controls.Add(new Label { Text = $"Sync paused • {records.Count:N0} deletions on hold", UseMnemonic = false,
+            Font = new Font("Segoe UI", 16, FontStyle.Bold), Dock = DockStyle.Fill });
+        layout.Controls.Add(new Label { Text = $"{account}\nReview individual files. Unselected items remain on hold. Keeping files excludes those paths from sync.",
+            UseMnemonic = false, AutoEllipsis = true, Dock = DockStyle.Fill });
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        var summary = new TabPage("Folder summary");
+        var details = new TabPage("File details");
+        tabs.TabPages.AddRange([summary, details]);
+        layout.Controls.Add(tabs);
+        var groups = new ListView { View = View.Details, Dock = DockStyle.Fill, FullRowSelect = true };
+        groups.Columns.Add("Folder • double-click to inspect", 440);
+        groups.Columns.Add("Items", 90);
+        groups.Columns.Add("Target", 145);
+        summary.Controls.Add(groups);
+        details.Controls.Add(_files);
+        _files.Columns.Add("Relative path", 440);
+        _files.Columns.Add("Target", 130);
+        _files.Columns.Add("Bytes", 115);
+        _files.BeginUpdate();
+        foreach (var group in records.GroupBy(r => (Folder: Path.GetDirectoryName(r.RelativePath), r.Side)))
+        {
+            var target = group.Key.Side == SyncSide.Remote ? "Drive trash" : "Local trash";
+            groups.Items.Add(new ListViewItem(new[] { string.IsNullOrEmpty(group.Key.Folder) ? "(root)" : group.Key.Folder,
+                group.Count().ToString("N0"), target }) { Tag = _files.Items.Count });
+            foreach (var r in group)
+                _files.Items.Add(new ListViewItem(new[] { r.RelativePath, target, r.SizeBytes.ToString("N0") }) { Tag = r });
+        }
+        _files.EndUpdate();
+        groups.ItemActivate += (_, _) =>
+        {
+            if (groups.SelectedItems.Count == 0) return;
+            tabs.SelectedIndex = 1;
+            _files.EnsureVisible((int)groups.SelectedItems[0].Tag!);
+            _files.TopItem = _files.Items[(int)groups.SelectedItems[0].Tag!];
+        };
+        var select = new CheckBox { Text = "Select all for review", AutoSize = true, Enabled = false };
+        layout.Controls.Add(select);
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        layout.Controls.Add(buttons);
+        Button Add(string text, ReviewAction action)
+        {
+            var button = new Button { Text = text, AutoSize = true, Padding = new Padding(6, 3, 6, 3) };
+            button.Click += (_, _) =>
+            {
+                if (action == ReviewAction.Trash && MessageBox.Show(this,
+                    $"Move exactly {Selection.Length:N0} selected items to trash? Review the target column first.",
+                    "Confirm deletion", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    return;
+                Decision = action;
+                Close();
+            };
+            buttons.Controls.Add(button);
+            return button;
+        }
+        var hold = Add("Stay paused", ReviewAction.Hold);
+        AcceptButton = CancelButton = hold;
+        var keep = Add("Keep && exclude", ReviewAction.Keep);
+        var restore = Add("Restore to PC", ReviewAction.Restore);
+        var trash = Add("Review deletion", ReviewAction.Trash);
+        void RefreshActions()
+        {
+            var selected = _selected;
+            select.Enabled = tabs.SelectedIndex == 1;
+            keep.Enabled = trash.Enabled = select.Enabled && selected.Count > 0;
+            restore.Enabled = keep.Enabled && selected.All(r => r.Side == SyncSide.Remote && r.TriggerReason != "FolderDeletedLocally");
+            trash.Text = $"Review deletion ({selected.Count:N0})";
+        }
+        bool bulk = false;
+        _files.ItemChecked += (_, e) =>
+        {
+            if (e.Item.Tag is not DeletionRecord item) return;
+            var changed = e.Item.Checked ? _selected.Add(item) : _selected.Remove(item);
+            if (changed && !bulk) RefreshActions();
+        };
+        select.CheckedChanged += (_, _) =>
+        {
+            bulk = true;
+            _files.BeginUpdate();
+            try
+            {
+                foreach (ListViewItem row in _files.Items) row.Checked = select.Checked;
+            }
+            finally { _files.EndUpdate(); }
+            bulk = false;
+            RefreshActions();
+        };
+        tabs.SelectedIndexChanged += (_, _) => RefreshActions();
+        RefreshActions();
     }
-    // Fluent theme (see Theme.cs): remaps colors/fonts by role, dark mode, rounded window corners.
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);

@@ -1033,6 +1033,44 @@ public sealed partial class SyncItApp : ApplicationContext
             togglePairPause:  pairId => TogglePairPause(pairId),
             showSettings:     () => ShowSettings()
         );
+        _dashboard.PreviewRequested += async id =>
+        {
+            SyncEngine? engine;
+            lock (_enginesLock) engine = _engines.FirstOrDefault(e => e.PairId == id);
+            if (engine is null) return;
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(_engineCts.Token);
+            using var preview = new Form { Text = "SyncIt — Preview & health", ClientSize = new Size(800, 520),
+                StartPosition = FormStartPosition.CenterParent, Padding = new Padding(16) };
+            var list = new ListBox { Dock = DockStyle.Fill, HorizontalScrollbar = true, IntegralHeight = false };
+            list.Items.Add("Checking metadata… This preview does not apply changes.");
+            preview.Controls.Add(list);
+            preview.FormClosing += (_, _) => cancel.Cancel();
+            preview.Show(_dashboard);
+            try
+            {
+                var rows = await Task.Run(() => engine.PreviewAsync(cancel.Token), cancel.Token);
+                if (preview.IsDisposed) return;
+                list.Items.Clear();
+                list.Items.Add("Metadata comparison • candidates may change after content checks");
+                list.Items.AddRange(rows.ToArray());
+                await Task.Delay(Timeout.Infinite, cancel.Token);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Preview failed for {PairId}", id);
+                MessageBox.Show("Could not compare both locations. Check connectivity and folder access.", "SyncIt");
+            }
+        };
+        _dashboard.ReviewRequested += async id =>
+        {
+            DeletionCoordinator? coordinator;
+            lock (_enginesLock) coordinator = _coordByPair.GetValueOrDefault(id);
+            if (coordinator is null) return;
+            try { await coordinator.RenotifyFrozenAsync(id, _engineCts.Token); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { _logger.LogError(ex, "Could not load held items"); }
+        };
         _dashboard.FormClosed += (_, _) => _dashboard = null;
         _dashboard.Show();
     }
@@ -1645,38 +1683,54 @@ public sealed partial class SyncItApp : ApplicationContext
     // Deletion freeze (engine event → UI)
     // =========================================================================
 
+    private readonly HashSet<string> _reviewing = new();
+
     private void OnDeletionFreezeTriggered(string pairId, IReadOnlyList<DeletionRecord> records)
     {
-        // Show the warning dialog immediately on the UI thread — don't rely on
-        // balloon tips which are easy to miss.
-        if (_config.NotifyDeletions)
-            InvokeUI(() => ShowBalloon("SyncIt: mass-deletion protection", $"{records.Count} deletion(s) are on hold for {PairAccountLabel(pairId)}. Nothing was deleted - review and approve or cancel.", ToolTipIcon.Warning));
-        InvokeUI(() =>
+        if (records.Count == 0 || _uiInvoker.IsDisposed) return;
+        _uiInvoker.BeginInvoke(new Action(async () =>
         {
-            _notifyIcon.Icon = _iconManager.WarningIcon;
-
-            using var form = new DeletionWarningForm(pairId, _lastStatus);
-            var result = form.ShowDialog();
-
-            // Direct call to coordinators (no IPC)
-            _ = Task.Run(async () =>
+            if (!_reviewing.Add(pairId)) return;
+            try
             {
-                foreach (var coord in _deletionCoordinators)
+                SyncEngine? engine;
+                DeletionCoordinator? coordinator;
+                lock (_enginesLock)
                 {
-                    try
-                    {
-                        if (result == DialogResult.Yes)
-                            await coord.ApproveFrozenAsync(pairId, _engineCts.Token);
-                        else
-                            await coord.CancelFrozenAsync(pairId, _engineCts.Token);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error handling frozen deletions for {PairId}", pairId);
-                    }
+                    engine = _engines.FirstOrDefault(e => e.PairId == pairId);
+                    coordinator = _coordByPair.GetValueOrDefault(pairId);
                 }
-            });
-        });
+                var pair = _config.SyncPairs.FirstOrDefault(p => p.Id == pairId);
+                if (engine is null || coordinator is null || pair is null) return;
+                var ct = _engineCts.Token;
+                _notifyIcon.Icon = _iconManager.WarningIcon;
+                using var form = new DeletionWarningForm(PairAccountLabel(pairId) ?? pairId, records);
+                form.ShowDialog();
+                var selected = form.Selection;
+                if (form.Decision == ReviewAction.Hold || selected.Length == 0) return;
+                lock (_enginesLock)
+                    if (_coordByPair.GetValueOrDefault(pairId) != coordinator) return;
+                if (form.Decision == ReviewAction.Keep)
+                {
+                    var before = pair.CloudOnlyPaths;
+                    pair.CloudOnlyPaths = before.Concat(selected.Select(r => r.RelativePath.Replace('\\', '/')))
+                        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    try { await SaveConfigQuietlyAsync(ct); }
+                    catch { pair.CloudOnlyPaths = before; throw; }
+                }
+                if (form.Decision == ReviewAction.Restore)
+                    foreach (var item in selected) await engine.RestoreMissingAsync(item, ct);
+                await coordinator.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(),
+                    form.Decision == ReviewAction.Trash, ct);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Safety review failed for {PairId}", pairId);
+                MessageBox.Show("Review incomplete. Check the remaining held items before resuming.", "SyncIt");
+            }
+            finally { _reviewing.Remove(pairId); }
+        }));
     }
 
     // =========================================================================

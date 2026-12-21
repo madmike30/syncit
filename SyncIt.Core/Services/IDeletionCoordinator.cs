@@ -23,17 +23,8 @@ public interface IDeletionCoordinator
     /// </summary>
     Task ExecuteApprovedAsync(SyncPair pair, CancellationToken ct = default);
 
-    /// <summary>
-    /// User approved frozen deletions (from tray app approval dialog).
-    /// Unfreezes and sets to Pending with 0 grace cycles (execute immediately next cycle).
-    /// </summary>
-    Task ApproveFrozenAsync(string syncPairId, CancellationToken ct = default);
-
-    /// <summary>
-    /// User rejected frozen deletions.
-    /// Marks them as Cancelled — they are never executed.
-    /// </summary>
-    Task CancelFrozenAsync(string syncPairId, CancellationToken ct = default);
+    int FrozenCount { get; }
+    Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct = default);
 
     /// <summary>
     /// Re-raise freeze notification for any frozen deletions from a previous session.

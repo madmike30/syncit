@@ -54,6 +54,56 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task FrozenJournal_DrivesStatusAndBlocksManualSync()
+    {
+        _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(11);
+        _engine.GetStatus().PendingDeletions.Should().Be(11);
+        _engine.GetStatus().State.Should().Be(SyncState.DeletionFrozen);
+        await _engine.TriggerSyncAsync(CancellationToken.None);
+        _mockDrive.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Preview_ReportsDuplicatesWithoutAdvancingOrWriting()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.SelectedSubfolders.Clear();
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        var a = new Google.Apis.Drive.v3.Data.File { Id = "a", Name = "copy.txt", MimeType = "text/plain" };
+        var b = new Google.Apis.Drive.v3.Data.File { Id = "b", Name = "copy.txt", MimeType = "text/plain" };
+        _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(ListFilesWithPaths((a, "copy.txt"), (b, "copy.txt")));
+        using var store = await TestHelpers.CreateInMemoryStateStoreAsync();
+        _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Local, It.IsAny<CancellationToken>()))
+            .Returns(store.StreamRecordsAsync(_pair.Id, SyncSide.Local));
+        var preview = await _engine.PreviewAsync(CancellationToken.None);
+        preview.Should().Contain(line => line.Contains("Duplicate name") && line.Contains("copy.txt"));
+        Directory.EnumerateFileSystemEntries(root.Path).Should().BeEmpty();
+        _mockDrive.Verify(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()), Times.Once);
+        _mockDrive.VerifyNoOtherCalls();
+        _mockStateStore.Verify(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Local, It.IsAny<CancellationToken>()), Times.Once);
+        _mockStateStore.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task RemoteFailure_DoesNotAdvanceChangeToken()
+    {
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");
+        var change = new Google.Apis.Drive.v3.Data.Change
+        {
+            FileId = "id", File = new Google.Apis.Drive.v3.Data.File { Id = "id" }
+        };
+        _mockDrive.Setup(d => d.ListChangesAsync("old", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Google.Apis.Drive.v3.Data.Change>)new[] { change }, "new"));
+        _mockDrive.Setup(d => d.GetRelativePathAsync("id", _pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("interrupted"));
+        await _engine.TriggerSyncAsync(CancellationToken.None);
+        _mockDrive.Verify(d => d.ListChangesAsync("old", It.IsAny<CancellationToken>()), Times.Once);
+        _mockStateStore.Verify(s => s.SavePageTokenAsync(_pair.Id, "new"), Times.Never);
+    }
+
+    [Fact]
     public void GetStatus_ReturnsCorrectPairId()
     {
         var status = _engine.GetStatus();

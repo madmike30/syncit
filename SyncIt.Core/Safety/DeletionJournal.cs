@@ -58,6 +58,10 @@ public sealed class DeletionJournal : IDisposable
                 grace_cycles   INTEGER NOT NULL DEFAULT 0
             ) STRICT;
 
+            CREATE TABLE IF NOT EXISTS deletion_failures (
+                id TEXT PRIMARY KEY, attempts INTEGER NOT NULL
+            ) STRICT;
+
             CREATE INDEX IF NOT EXISTS idx_del_status
             ON deletion_records (status, scheduled_utc);
 
@@ -68,8 +72,60 @@ public sealed class DeletionJournal : IDisposable
         _logger.LogDebug("DeletionJournal initialized.");
     }
 
+    public async Task<int> RecordFailureAsync(string id, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO deletion_failures VALUES (@id, 1)
+            ON CONFLICT(id) DO UPDATE SET attempts=attempts+1 RETURNING attempts;
+            """;
+        cmd.Parameters.AddWithValue("@id", id);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
+    }
+
+    public async Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct)
+    {
+        if (ids.Count == 0) return;
+        await using var conn = await OpenAsync(ct);
+        using var tx = conn.BeginTransaction();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE deletion_records SET status=@next, grace_cycles=0
+            WHERE sync_pair_id=@pair AND id=@id AND status=@frozen;
+            """;
+        cmd.Parameters.AddWithValue("@pair", pairId);
+        cmd.Parameters.AddWithValue("@next", (int)(approve ? DeletionStatus.Pending : DeletionStatus.Cancelled));
+        cmd.Parameters.AddWithValue("@frozen", (int)DeletionStatus.Frozen);
+        var key = cmd.Parameters.Add("@id", SqliteType.Text);
+        foreach (var id in ids)
+        {
+            key.Value = id;
+            if (await cmd.ExecuteNonQueryAsync(ct) != 1)
+                throw new InvalidOperationException("The review changed. Refresh before deciding.");
+        }
+        tx.Commit();
+    }
+
+    public async Task<HashSet<string>> ActivePathsAsync(string pairId, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT side, relative_path FROM deletion_records WHERE sync_pair_id=@pair AND status IN (0,2)";
+        cmd.Parameters.AddWithValue("@pair", pairId);
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            paths.Add($"{reader.GetInt32(0)}:{reader.GetString(1)}");
+        return paths;
+    }
+
     /// <summary>Record a new deletion before it is executed.</summary>
-    public async Task RecordAsync(DeletionRecord record, CancellationToken ct = default)
+    public Task RecordAsync(DeletionRecord record, CancellationToken ct = default) =>
+        RecordBatchAsync([record], ct);
+
+    public async Task RecordBatchAsync(IEnumerable<DeletionRecord> records, CancellationToken ct)
     {
         await using var conn = await OpenAsync(ct);
         await using var cmd  = conn.CreateCommand();
@@ -81,11 +137,15 @@ public sealed class DeletionJournal : IDisposable
                 (@id, @pair, @path, @side, @driveId, @size, @mtime, @sched, @exec,
                  @reason, @status, @trash, @grace);
             """;
-        AddParams(cmd, record);
-        await cmd.ExecuteNonQueryAsync(ct);
-        _logger.LogInformation(
-            "Deletion recorded: {Path} (side={Side}, status={Status}, reason={Reason})",
-            record.RelativePath, record.Side, record.Status, record.TriggerReason);
+        using var tx = conn.BeginTransaction();
+        cmd.Transaction = tx;
+        foreach (var record in records)
+        {
+            cmd.Parameters.Clear();
+            AddParams(cmd, record);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        tx.Commit();
     }
 
     /// <summary>Update the status (and optional executed time / trash path) of an existing record.</summary>

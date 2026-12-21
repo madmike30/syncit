@@ -92,6 +92,10 @@ public class SyncPair
     /// a selected subfolder are excluded from sync.
     /// </summary>
     public List<string> SelectedSubfolders { get; set; } = new();
+
+    // Literal paths, never interpreted as glob expressions.
+    public string[] CloudOnlyPaths { get; set; } = [];
+
 }
 
 /// <summary>Direction of a sync pair.</summary>

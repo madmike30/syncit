@@ -88,6 +88,13 @@ public sealed class DeletionSafetyValidator
                 $"{totalPending} files would be deleted (limit: {_config.MaxDeletionsPerCycle}).");
         }
 
+        if (totalPending >= 3)
+        {
+            var tracked = await _store.CountRecordsAsync(pair.Id, SyncSide.Local);
+            if (tracked > 0 && totalPending * 5L >= tracked)
+                return ValidationResult.Freeze(withBaseline, "At least 20% of the local baseline is affected.");
+        }
+
         _logger.LogDebug("Deletion validation passed: {Count} deletions approved for grace period.", withBaseline.Count);
         return ValidationResult.Proceed(withBaseline);
     }

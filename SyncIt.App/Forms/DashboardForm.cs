@@ -63,6 +63,9 @@ public sealed class DashboardForm : Form
     private readonly Action<string>? _togglePairPause;
     private Dictionary<string, (string Email, Color Color)> _pairAccounts = new();
 
+    public event Action<string>? ReviewRequested;
+    public event Action<string>? PreviewRequested;
+
     public DashboardForm(
         Func<SyncStatus?> getStatus,
         Func<IReadOnlyList<FileTransferProgress>?> getTransfers,
@@ -611,6 +614,20 @@ public sealed class DashboardForm : Form
                 stateLabel.ForeColor = AccentRed;
             }
 
+            if (pair.PendingDeletions > 0)
+            {
+                stateLabel.Text = $"Sync paused • {pair.PendingDeletions:N0} on hold • Review changes →";
+                stateLabel.ForeColor = AccentBlue;
+                stateLabel.Cursor = Cursors.Hand;
+                stateLabel.Click += (_, _) => ReviewRequested?.Invoke(pairId);
+            }
+            var preview = new LinkLabel
+            {
+                Text = "Preview & check health", AutoSize = true,
+                Location = new Point(card.Width - 200, 64), Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            preview.LinkClicked += (_, _) => PreviewRequested?.Invoke(pairId);
+            card.Controls.Add(preview);
             card.Controls.Add(pairDot);
             card.Controls.Add(nameLabel);
             card.Controls.Add(stateLabel);

@@ -22,7 +22,7 @@ namespace SyncIt.Core.Services;
 ///
 /// Delete safety: all deletes go through DeletionCoordinator, never directly.
 /// </summary>
-public sealed class SyncEngine : ISyncEngine
+public sealed partial class SyncEngine : ISyncEngine
 {
     private readonly SyncPair _pair;
     private readonly SyncConfig _config;
@@ -79,6 +79,7 @@ public sealed class SyncEngine : ISyncEngine
 
     private bool IsHeld()
     {
+        if (_deletionCoordinator.FrozenCount > 0) return true;
         if (Volatile.Read(ref _paused) == 1) return true;
         if (_localRootMissing) return true;
         if (!RemovableDrives.IsAvailable(_pair, Volumes))
@@ -188,11 +189,6 @@ public sealed class SyncEngine : ISyncEngine
             return;
         }
 
-        // Step 1b: Re-notify about any frozen deletions from previous sessions.
-        // Don't auto-cancel — let the user decide. Re-trigger the freeze event
-        // so the UI can show the approval dialog again.
-        await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
-
         // Step 2: Initialize Drive page token (for remote change polling)
         await EnsurePageTokenAsync(pair, ct);
 
@@ -224,7 +220,8 @@ public sealed class SyncEngine : ISyncEngine
             if (baselineCount == 0)
             {
                 SetState(SyncState.Syncing, "Initial sync...");
-                await InitialSyncAsync(pair, ct);
+                await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
+                if (_deletionCoordinator.FrozenCount == 0) await InitialSyncAsync(pair, ct);
             }
             else
             {
@@ -277,12 +274,28 @@ public sealed class SyncEngine : ISyncEngine
         _logger.LogInformation("Sync engine started for pair '{Id}'.", pair.Id);
     }
 
+    public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
+    {
+        if (item.SyncPairId != _pair.Id || item.Side != SyncSide.Remote || item.DriveFileId is null ||
+            item.TriggerReason == "FolderDeletedLocally" || !_globFilter.IsIncluded(item.RelativePath, _pair))
+            throw new InvalidOperationException("This item cannot be restored automatically.");
+        var file = await _driveService.GetFileAsync(item.DriveFileId, ct);
+        if (file is null || file.Trashed == true || file.Id != item.DriveFileId ||
+            await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) != item.RelativePath)
+            throw new InvalidOperationException("The Drive item has changed. Review it again.");
+        var path = PathHelper.ToAbsolute(_pair.LocalPath, item.RelativePath);
+        if (IOFile.Exists(path) || Directory.Exists(path) || !Directory.Exists(_pair.LocalPath))
+            throw new InvalidOperationException("The local location changed. Restore stopped.");
+        await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true);
+        if (!IOFile.Exists(path)) throw new IOException("Restore could not be verified.");
+    }
+
     public void Pause()  { Interlocked.Exchange(ref _paused, 1); SetState(SyncState.Paused); }
     public void Resume() { Interlocked.Exchange(ref _paused, 0); SetState(SyncState.Idle); }
 
     public async Task TriggerSyncAsync(CancellationToken ct)
     {
-        await RunSyncCycleAsync(_pair, ct);
+        if (!IsHeld()) await RunSyncCycleAsync(_pair, ct);
     }
 
     /// <summary>ID of the pair this engine syncs.</summary>
@@ -293,7 +306,8 @@ public sealed class SyncEngine : ISyncEngine
         SyncPairId         = _pair.Id,
         LocalPath          = _pair.LocalPath,
         RemoteFolderName   = _pair.RemoteFolderName,
-        State              = _state,
+        State              = _deletionCoordinator.FrozenCount > 0 ? SyncState.DeletionFrozen : _state,
+        PendingDeletions   = _deletionCoordinator.FrozenCount,
         PendingChanges     = _changeQueue.ReadyCount + _changeQueue.PendingCount,
         FailedOperations   = _retryTracker?.FailedCount ?? 0,
         ExhaustedRetries   = _retryTracker?.ExhaustedCount ?? 0,
@@ -563,19 +577,23 @@ public sealed class SyncEngine : ISyncEngine
                 // matches existing files and never deletes.
                 _logger.LogWarning("Drive change token expired for pair {Id}; running a full rescan.", pair.Id);
                 var freshToken = await _driveService.GetStartPageTokenAsync(ct);
-                await _stateStore.SavePageTokenAsync(pair.Id, freshToken);
                 SetState(SyncState.Syncing, "Rescanning...");
                 await InitialSyncAsync(pair, ct);
+                await _stateStore.SavePageTokenAsync(pair.Id, freshToken);
                 LogActivity(ActivityType.Info, "", details: "Full rescan after Drive change history expired");
                 await _stateStore.SetLastSyncTimeAsync(pair.Id, DateTime.UtcNow);
                 _metrics.EndCycle();
                 MarkCycleSucceeded(pair);
                 return true;
             }
-            await _stateStore.SavePageTokenAsync(pair.Id, newToken);
 
             foreach (var change in changes)
             {
+                if (_deletionCoordinator.FrozenCount > 0)
+                {
+                    _metrics.EndCycle();
+                    return false;
+                }
                 // Handle deletions: file trashed on Drive, permanently deleted, or removed from our view
                 if (change.File is null || change.File.Trashed == true || change.Removed == true)
                 {
@@ -601,6 +619,8 @@ public sealed class SyncEngine : ISyncEngine
 
                 await HandleRemoteChangeAsync(change.File, relativePath, pair, ct);
             }
+
+            await _stateStore.SavePageTokenAsync(pair.Id, newToken);
 
             // Execute any approved deletions
             await _deletionCoordinator.ExecuteApprovedAsync(pair, ct);
@@ -662,55 +682,7 @@ public sealed class SyncEngine : ISyncEngine
         _logger.LogInformation("Running initial sync for pair '{Id}'...", pair.Id);
         const int maxConcurrency = 8;
 
-        // Collect remote files into a dictionary for O(1) lookup
-        var remoteFiles = new Dictionary<string, Google.Apis.Drive.v3.Data.File>(PathKey.Comparer);
-
-        if (pair.SelectedSubfolders.Count > 0)
-        {
-            // Optimization: only list files from selected subfolders instead of entire Drive root.
-            // Find the Drive ID of each selected subfolder, then list files from it.
-            var topLevelFolders = await _driveService.ListSubfoldersAsync(pair.RemoteFolderId, "", maxDepth: 1, ct: ct);
-
-            foreach (var selectedFolder in pair.SelectedSubfolders)
-            {
-                // Match the selected subfolder name to a top-level Drive folder
-                var topName = selectedFolder.Contains('/') ? selectedFolder[..selectedFolder.IndexOf('/')] : selectedFolder;
-                var match = topLevelFolders.FirstOrDefault(f =>
-                    f.Name.Equals(topName, StringComparison.OrdinalIgnoreCase));
-
-                if (match is null)
-                {
-                    _logger.LogWarning("Selected subfolder '{Folder}' not found in Drive root — skipping.", selectedFolder);
-                    continue;
-                }
-
-                // Add the top-level folder itself (ListFilesWithPathsAsync lists from inside it)
-                remoteFiles[match.RelativePath] = new DriveFile
-                {
-                    Id = match.DriveId, Name = match.Name,
-                    MimeType = "application/vnd.google-apps.folder",
-                };
-
-                // List all files recursively with paths built during traversal (no extra API calls)
-                await foreach (var (file, rel) in _driveService.ListFilesWithPathsAsync(match.DriveId, match.RelativePath, ct))
-                {
-                    var syncRel = GetRemoteSyncRelativePath(file, rel);
-                    if (_globFilter.IsIncluded(syncRel, pair))
-                        AddRemote(remoteFiles, syncRel, file);
-                }
-            }
-        }
-        else
-        {
-            // No subfolder selection — list everything from the remote root
-            await foreach (var (file, rel) in _driveService.ListFilesWithPathsAsync(pair.RemoteFolderId, "", ct))
-            {
-                var syncRel = GetRemoteSyncRelativePath(file, rel);
-                if (_globFilter.IsIncluded(syncRel, pair))
-                    AddRemote(remoteFiles, syncRel, file);
-            }
-        }
-
+        var remoteFiles = await ScanRemoteAsync(pair, pair.SelectedSubfolders, ct);
         _logger.LogInformation("Initial sync: found {Remote} remote files for pair '{Id}'.", remoteFiles.Count, pair.Id);
 
         // Collect local files and categorize them
@@ -815,6 +787,7 @@ public sealed class SyncEngine : ISyncEngine
     {
         _logger.LogInformation("Reconciling local changes for pair '{Id}'...", pair.Id);
         int deleted = 0, modified = 0;
+        var missing = new List<DeletionRecord>();
 
         // 1. Check baseline records against actual files — detect deletes and modifications
         var baselinePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -831,14 +804,18 @@ public sealed class SyncEngine : ISyncEngine
 
             if (!IOFile.Exists(absPath) && !Directory.Exists(absPath))
             {
-                // Item in baseline but missing locally — was deleted while we were stopped
-                _changeQueue.Enqueue(new ChangeEvent
+                // An absent path after downtime is ambiguous. Never queue a synthetic live delete.
+                if (SyncModePolicy.PropagatesLocalDeletes(pair))
                 {
-                    SyncPairId   = pair.Id,
-                    Side         = SyncSide.Local,
-                    Kind         = ChangeKind.Deleted,
-                    RelativePath = rec.RelativePath,
-                });
+                    var remote = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, rec.RelativePath);
+                    if (remote is { IsDeleted: false, DriveFileId: not null })
+                        missing.Add(new DeletionRecord
+                        {
+                            SyncPairId = pair.Id, Side = SyncSide.Remote, RelativePath = rec.RelativePath,
+                            DriveFileId = remote.DriveFileId, SizeBytes = remote.SizeBytes,
+                            ModifiedUtc = remote.ModifiedUtc, TriggerReason = "MissingAtStartup"
+                        });
+                }
                 deleted++;
             }
             else
@@ -859,6 +836,11 @@ public sealed class SyncEngine : ISyncEngine
             }
         }
 
+        if (missing.Count > 0)
+            await _deletionCoordinator.SubmitAsync(pair, missing, ct);
+        else
+            await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
+        // Continue inventory while held. Queue new files for the consumer, which waits for review.
         // 2. Check for new local files not in baseline.
         // Instead of blindly uploading, run through initial-sync logic (check Drive first)
         // to avoid re-uploading files that already exist remotely (e.g. newly added subfolder).
@@ -894,7 +876,14 @@ public sealed class SyncEngine : ISyncEngine
             _logger.LogInformation(
                 "Reconciliation found {New} new local files for pair '{Id}' — running initial sync for them.",
                 newLocalFiles.Count, pair.Id);
-            await ReconcileNewFilesViaInitialSyncAsync(pair, newLocalFiles, ct);
+            if (_deletionCoordinator.FrozenCount == 0)
+                await ReconcileNewFilesViaInitialSyncAsync(pair, newLocalFiles, ct);
+            else
+                foreach (var (_, rel) in newLocalFiles)
+                    _changeQueue.Enqueue(new ChangeEvent
+                    {
+                        SyncPairId = pair.Id, Side = SyncSide.Local, Kind = ChangeKind.Created, RelativePath = rel
+                    });
         }
         else if (deleted + modified == 0)
         {
@@ -915,38 +904,8 @@ public sealed class SyncEngine : ISyncEngine
         const int maxConcurrency = 8;
 
         // Determine which subfolders contain new files and list remote files for them
-        var remoteFiles = new Dictionary<string, DriveFile>(PathKey.Comparer);
-        var subfoldersToList = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var (_, rel) in newLocalFiles)
-        {
-            var topFolder = rel.Contains('/') ? rel[..rel.IndexOf('/')] : rel;
-            subfoldersToList.Add(topFolder);
-        }
-
-        // List remote files for the relevant subfolders (using fast path-building traversal)
-        var topLevelFolders = await _driveService.ListSubfoldersAsync(pair.RemoteFolderId, "", maxDepth: 1, ct: ct);
-        foreach (var folderName in subfoldersToList)
-        {
-            var match = topLevelFolders.FirstOrDefault(f =>
-                f.Name.Equals(folderName, StringComparison.OrdinalIgnoreCase));
-            if (match is null) continue;
-
-            // Add the top-level folder itself
-            remoteFiles[match.RelativePath] = new DriveFile
-            {
-                Id = match.DriveId, Name = match.Name,
-                MimeType = "application/vnd.google-apps.folder",
-            };
-
-            await foreach (var (file, rel) in _driveService.ListFilesWithPathsAsync(match.DriveId, match.RelativePath, ct))
-            {
-                var syncRel = GetRemoteSyncRelativePath(file, rel);
-                if (_globFilter.IsIncluded(syncRel, pair))
-                    AddRemote(remoteFiles, syncRel, file);
-            }
-        }
-
+        var folders = newLocalFiles.Select(f => f.rel.Split('/')[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var remoteFiles = await ScanRemoteAsync(pair, folders, ct);
         _logger.LogInformation("Reconciliation: found {Remote} remote files for comparison.", remoteFiles.Count);
 
         // Categorize: both-exist vs upload-only
@@ -1404,7 +1363,7 @@ public sealed class SyncEngine : ISyncEngine
         if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair)) return; // backup only: never delete on the PC
         // Find by driveFileId since we only have the ID, not the path
         var found = await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, driveFileId);
-        if (found is null) return;
+        if (found is null || !_globFilter.IsIncluded(found.RelativePath, pair)) return;
 
         // Check if local file was modified since our baseline — if so, keep it (local wins)
         var localAbsPath = PathHelper.ToAbsolute(pair.LocalPath, found.RelativePath);
@@ -1431,6 +1390,7 @@ public sealed class SyncEngine : ISyncEngine
         {
             SyncPairId    = pair.Id,
             RelativePath  = found.RelativePath,
+            DriveFileId   = driveFileId,
             Side          = SyncSide.Local,   // we're deleting the LOCAL copy
             SizeBytes     = found.SizeBytes,
             ModifiedUtc   = found.ModifiedUtc,
@@ -1541,7 +1501,7 @@ public sealed class SyncEngine : ISyncEngine
         Google.Apis.Drive.v3.Data.File file,
         string relativePath,
         SyncPair pair,
-        CancellationToken ct)
+        CancellationToken ct, bool restore = false)
     {
         if (!SyncModePolicy.AllowsDownload(pair))
         {
@@ -1607,8 +1567,8 @@ public sealed class SyncEngine : ISyncEngine
                 using var ms = new MemoryStream();
                 await _driveService.ExportGoogleDocAsync(file.Id, exportMime, ms, ct);
                 ms.Position = 0;
-                ExportedFiles.ClearReadOnly(outputPath); // a read-only target would block the replace
-                await _atomicWriter.WriteAsync(ms, outputPath, null, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct);
+                if (!restore) ExportedFiles.ClearReadOnly(outputPath); // a read-only target would block the replace
+                await _atomicWriter.WriteAsync(ms, outputPath, null, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct, overwrite: !restore);
                 if (pair.ExportReadOnly) ExportedFiles.MarkReadOnly(outputPath);
             }
             else if (totalBytes > 5 * 1024 * 1024)
@@ -1619,7 +1579,7 @@ public sealed class SyncEngine : ISyncEngine
                     outputPath,
                     expectedMd5,
                     file.ModifiedTimeDateTimeOffset?.UtcDateTime,
-                    ct);
+                    ct, overwrite: !restore);
             }
             else
             {
@@ -1627,7 +1587,7 @@ public sealed class SyncEngine : ISyncEngine
                 using var ms = new MemoryStream();
                 await _driveService.DownloadFileAsync(file.Id, ms, progress, ct);
                 ms.Position = 0;
-                await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct);
+                await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct, overwrite: !restore);
             }
 
             // Update baseline records
@@ -1828,11 +1788,12 @@ public sealed class SyncEngine : ISyncEngine
     /// a Windows folder can't hold them. SyncIt keeps the most recently modified one and warns,
     /// instead of silently picking one at random.
     /// </summary>
-    private void AddRemote(Dictionary<string, DriveFile> remoteFiles, string relativePath, DriveFile file)
+    private void AddRemote(Dictionary<string, DriveFile> remoteFiles, string relativePath, DriveFile file, HashSet<string>? duplicates = null)
     {
         if (remoteFiles.TryGetValue(relativePath, out var existing) && existing.Id != file.Id)
         {
-            if (_duplicateRemotePaths.TryAdd(relativePath, 0))
+            if (duplicates is not null) duplicates.Add(relativePath);
+            else if (_duplicateRemotePaths.TryAdd(relativePath, 0))
             {
                 _logger.LogWarning(
                     "Google Drive has more than one item named '{Path}'. SyncIt syncs the most recently modified one; " +
@@ -1931,15 +1892,7 @@ public sealed class SyncEngine : ISyncEngine
     {
         _state = state;
         var handler = StatusChanged;
-        handler?.Invoke(new SyncPairStatus
-        {
-            SyncPairId       = _pair.Id,
-            LocalPath        = _pair.LocalPath,
-            RemoteFolderName = _pair.RemoteFolderName,
-            State            = state,
-            PendingChanges   = _changeQueue.ReadyCount + _changeQueue.PendingCount,
-            LastError        = activity is not null ? null : _lastError,
-        });
+        handler?.Invoke(GetStatus());
     }
 
     public async ValueTask DisposeAsync()

@@ -93,6 +93,17 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
             relativePath: "remote.txt",
             graceCycles: 0);
         record.DriveFileId = "drive-id-123";
+        _pair.LocalPath = Path.GetTempPath();
+        record.RelativePath = Guid.NewGuid().ToString("N") + ".txt";
+        record.ModifiedUtc = DateTime.UtcNow;
+        var baseline = TestHelpers.CreateFileRecord(relativePath: record.RelativePath, side: SyncSide.Remote);
+        baseline.DriveFileId = record.DriveFileId;
+        baseline.ModifiedUtc = record.ModifiedUtc;
+        await _stateStore.UpsertRecordAsync(baseline);
+        _mockDrive.Setup(d => d.GetFileAsync(record.DriveFileId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Google.Apis.Drive.v3.Data.File { Id = record.DriveFileId, ModifiedTimeDateTimeOffset = record.ModifiedUtc });
+        _mockDrive.Setup(d => d.GetRelativePathAsync(record.DriveFileId, _pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(record.RelativePath);
         await _journal.RecordAsync(record);
 
         _mockDrive.Setup(d => d.TrashFileAsync("drive-id-123", It.IsAny<CancellationToken>()))
@@ -109,7 +120,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         var record = TestHelpers.CreateDeletionRecord(status: DeletionStatus.Frozen);
         await _journal.RecordAsync(record);
 
-        await _coordinator.ApproveFrozenAsync("test0001");
+        await _coordinator.ResolveAsync("test0001", [record.Id], true);
 
         // Should now be Pending (unfrozen)
         var frozen = new List<DeletionRecord>();
@@ -127,7 +138,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         var record = TestHelpers.CreateDeletionRecord(status: DeletionStatus.Frozen);
         await _journal.RecordAsync(record);
 
-        await _coordinator.CancelFrozenAsync("test0001");
+        await _coordinator.ResolveAsync("test0001", [record.Id], false);
 
         var frozen = new List<DeletionRecord>();
         await foreach (var del in _journal.GetFrozenAsync("test0001"))
@@ -136,6 +147,110 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
 
         var pending = await _journal.CountPendingAsync("test0001");
         pending.Should().Be(0); // cancelled, not pending
+    }
+
+    [Fact]
+    public async Task OfflineBatch_FreezesEvenOne_AndDoesNotDuplicateAfterRestart()
+    {
+        await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
+        item.TriggerReason = "MissingAtStartup";
+        IReadOnlyList<DeletionRecord>? snapshot = null;
+        _coordinator.DeletionFreezeTriggered += (_, rows) => snapshot = rows;
+        (await _coordinator.SubmitAsync(_pair, [item])).Should().BeTrue();
+        snapshot.Should().ContainSingle(x => x.Id == item.Id && x.Status == DeletionStatus.Frozen);
+        await _coordinator.RenotifyFrozenAsync(_pair.Id);
+        await _coordinator.SubmitAsync(_pair, [item with { Id = Guid.NewGuid().ToString() }]);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(1);
+        _pair.CloudOnlyPaths = [item.RelativePath];
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], false);
+        await _coordinator.SubmitAsync(_pair, [item with { Id = Guid.NewGuid().ToString() }]);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ThreeOfTen_FreezeBelowAbsoluteLimit()
+    {
+        for (var i = 0; i < 10; i++)
+            await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(relativePath: $"{i}.txt"));
+        var items = Enumerable.Range(0, 3).Select(i => TestHelpers.CreateDeletionRecord(relativePath: $"{i}.txt")).ToArray();
+        (await _coordinator.SubmitAsync(_pair, items)).Should().BeTrue();
+        _coordinator.FrozenCount.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task LargeBatch_IsOneSnapshotWithNoExecutableRows()
+    {
+        var items = Enumerable.Range(0, 3782).Select(i => TestHelpers.CreateDeletionRecord(
+            relativePath: $"archive/{i}.txt", side: SyncSide.Remote)).ToArray();
+        foreach (var item in items)
+        {
+            item.TriggerReason = "MissingAtStartup";
+            await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(relativePath: item.RelativePath, side: item.Side));
+        }
+        var events = 0;
+        _coordinator.DeletionFreezeTriggered += (_, rows) =>
+        {
+            events++;
+            rows.Count.Should().Be(items.Length);
+        };
+        (await _coordinator.SubmitAsync(_pair, items)).Should().BeTrue();
+        events.Should().Be(1);
+        (await _journal.CountActivePendingAsync(_pair.Id)).Should().Be(0);
+        _mockDrive.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task ReviewScope_IsAtomicAndLeavesLaterItemsFrozen()
+    {
+        var first = TestHelpers.CreateDeletionRecord(status: DeletionStatus.Frozen);
+        var later = TestHelpers.CreateDeletionRecord(relativePath: "later", status: DeletionStatus.Frozen);
+        await _journal.RecordAsync(first);
+        await _journal.RecordAsync(later);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _coordinator.ResolveAsync(_pair.Id, [first.Id, "stale"], true));
+        (await _journal.CountActivePendingAsync(_pair.Id)).Should().Be(0);
+        await _coordinator.ResolveAsync(_pair.Id, [first.Id], true);
+        _coordinator.FrozenCount.Should().Be(1);
+        await _coordinator.ExecuteApprovedAsync(_pair);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ReappearedLocalFile_PreventsDriveTrash()
+    {
+        var path = Path.GetTempFileName();
+        _pair.LocalPath = Path.GetDirectoryName(path)!;
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: Path.GetFileName(path), graceCycles: 0);
+        item.DriveFileId = "drive";
+        await _journal.RecordAsync(item);
+        await _coordinator.ExecuteApprovedAsync(_pair);
+        _mockDrive.VerifyNoOtherCalls();
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task PersistentFailure_StopsAfterThreeAttempts()
+    {
+        _pair.LocalPath = Path.GetTempPath();
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: Guid.NewGuid().ToString(), graceCycles: 0);
+        item.DriveFileId = "drive";
+        await _journal.RecordAsync(item);
+        _mockDrive.Setup(d => d.GetFileAsync("drive", It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
+        for (int i = 0; i < 5; i++) await _coordinator.ExecuteApprovedAsync(_pair);
+        _mockDrive.Verify(d => d.GetFileAsync("drive", It.IsAny<CancellationToken>()), Times.Exactly(3));
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
+    }
+
+    [Fact]
+    public void LiteralCloudExclusions_DoNotInterpretGlobCharacters()
+    {
+        _pair.CloudOnlyPaths = ["reports/[1]", "archive"];
+        var filter = new GlobFilter();
+        filter.IsIncluded("reports/[1]/file", _pair).Should().BeFalse();
+        filter.IsIncluded("reports/1/file", _pair).Should().BeTrue();
+        filter.IsIncluded("Archive/notes", _pair).Should().BeFalse();
+        filter.IsIncluded("archive-copy/notes", _pair).Should().BeTrue();
     }
 
     [Fact]

@@ -46,6 +46,9 @@ public sealed class GlobFilter : IGlobFilter
         // Normalize path to forward slashes (glob patterns use /)
         var path = relativePath.Replace('\\', '/');
 
+        if (pair.CloudOnlyPaths.Any(p => path.Equals(p, StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(p + "/", StringComparison.OrdinalIgnoreCase))) return true;
+
         // Rule 0: built-in temporary/lock files
         var slash = path.LastIndexOf('/');
         if (IsTemporaryFileName(slash >= 0 ? path[(slash + 1)..] : path)) return true;
