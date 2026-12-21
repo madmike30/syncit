@@ -1363,19 +1363,9 @@ public sealed partial class SyncEngine : ISyncEngine
 
             if (Path.Exists(localAbsPath))
             {
-                // Workspace exports have no comparable Drive hash. Never adopt an unrelated
-                // local file. Persist a remedy before consuming this change and its siblings.
                 if (GoogleDocExportMap.TryGetExport(file.MimeType, pair, out _, out _))
                 {
-                    if (!pair.ExportGoogleDocs) return;
-                    const string message = "Export skipped because the local path exists. Rename the document in Drive to a unique name to retry.";
-                    _logger.LogWarning("{Path}: {Reason}", relativePath, message);
-                    if (_activityLog is not null)
-                        await _activityLog.RecordAsync(new ActivityRecord
-                        {
-                            SyncPairId = pair.Id, Type = ActivityType.Error,
-                            RelativePath = relativePath, Details = message
-                        });
+                    await ReportOccupiedExportAsync(pair, relativePath);
                     return;
                 }
                 if (!IOFile.Exists(localAbsPath) || string.IsNullOrEmpty(file.Md5Checksum) ||
@@ -1725,6 +1715,19 @@ public sealed partial class SyncEngine : ISyncEngine
     // Conflict resolution
     // -------------------------------------------------------------------------
 
+    private async Task ReportOccupiedExportAsync(SyncPair pair, string relativePath)
+    {
+        if (!pair.ExportGoogleDocs) return;
+        const string message = "Export skipped because the local path exists. Rename the document in Drive to a unique name to retry.";
+        _logger.LogWarning("{Path}: {Reason}", relativePath, message);
+        if (_activityLog is not null)
+            await _activityLog.RecordAsync(new ActivityRecord
+            {
+                SyncPairId = pair.Id, Type = ActivityType.Error,
+                RelativePath = relativePath, Details = message
+            });
+    }
+
     private async Task HandleBothExistAsync(
         string relativePath,
         string localAbsPath,
@@ -1732,8 +1735,16 @@ public sealed partial class SyncEngine : ISyncEngine
         SyncPair pair,
         CancellationToken ct)
     {
-        // Google Apps files (Docs, Sheets, etc.) have no md5Checksum — can't hash-compare.
-        // If both sides exist, just record baselines and skip transfer.
+        // A restart or full rescan must not give an unrelated local file to a Workspace
+        // document. Only a successful export establishes ownership. Preserve existing history.
+        if (GoogleDocExportMap.TryGetExport(remoteFile.MimeType, pair, out _, out _))
+        {
+            var known = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath);
+            if (known is null || known.IsDeleted || known.DriveFileId != remoteFile.Id)
+                await ReportOccupiedExportAsync(pair, relativePath);
+            return;
+        }
+
         if (remoteFile.Md5Checksum is null)
         {
             var localInfo = new FileInfo(localAbsPath);

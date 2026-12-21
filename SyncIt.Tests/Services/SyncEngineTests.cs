@@ -294,6 +294,10 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockDrive.Setup(d => d.ListChangesAsync("old", It.IsAny<CancellationToken>()))
             .ReturnsAsync(((IReadOnlyList<Google.Apis.Drive.v3.Data.Change>)changes, "new"));
         await _engine.TriggerSyncAsync(CancellationToken.None);
+        // Startup reconciliation sees the same two files after the checkpoint advanced.
+        var reconcile = typeof(SyncEngine).GetMethod("HandleBothExistAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await (Task)reconcile.Invoke(_engine, ["report.docx", path, changes[0].File, _pair, CancellationToken.None])!;
         File.ReadAllText(path).Should().Be("mine");
         _mockStateStore.Verify(s => s.UpsertRecordAsync(It.Is<FileRecord>(r => r.RelativePath == "report.docx")), Times.Never);
         Directory.Exists(Path.Combine(root.Path, "later")).Should().BeTrue();

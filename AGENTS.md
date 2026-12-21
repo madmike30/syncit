@@ -40,13 +40,13 @@ The sync root is always Google Drive root (`"root"` alias). Users select which D
 ### Deletion safety pipeline (3 layers)
 1. **Baseline validation** — only delete files with known sync history
 2. **Threshold freeze** — freeze above the configured count limit, at least three items affecting 20% of the baseline, or missing startup files. Never trash Drive files or folders in response to local deletion. Offer exclusion or restore for individual files. Only reviewed IDs can be approved
-3. **Grace period** — deletions wait 2 poll cycles (~60s) before executing; only local files can be moved to `.syncit-trash`
+3. **Grace period** — confirmed Drive trash events wait 2 poll cycles (~60s) before moving eligible local files to `.syncit-trash`
 
 ### Echo detection
 After uploading, the Changes API echoes the change back. `DriveRevisionId` comparison prevents re-downloading our own uploads.
 
 ### Google Docs handling
-Google Apps files (Docs, Sheets, etc.) use Export API, not Download. `GoogleDocExportMap` maps MIME types to export formats. Non-exportable types (shortcuts, forms, maps) are skipped. Google Apps files have no `md5Checksum` — `HandleBothExistAsync` detects this and records baselines without hash comparison to avoid false conflicts on every restart.
+Google Apps files (Docs, Sheets, etc.) use Export API, not Download. `GoogleDocExportMap` maps MIME types to export formats. Non-exportable types (shortcuts, forms, maps) are skipped. Google Apps files have no `md5Checksum` — only a successful export establishes ownership. Preserve unrelated occupied paths on polling, restart and rescan. Verify the activity notice and rename the Drive document to a unique name to retry.
 
 ### Change detection
 - **Local**: FileSystemWatcher → ChangeQueue (500ms debounce) → consumer task
@@ -194,7 +194,7 @@ Run each test sequentially, waiting ~35s between tests for a full poll cycle. Ve
 | 2 | **Modify file** | `echo "modified" >> <syncfolder>/test-file.txt` | `Updated: test-file.txt` |
 | 3 | **Create folder** | `mkdir <syncfolder>/test-folder` | `Created Drive folder 'test-folder'` + `Folder created: test-folder` |
 | 4 | **Create nested file** | `echo "nested" > <syncfolder>/test-folder/nested.txt` | `Uploaded: test-folder/nested.txt` |
-| 5 | **Rename file** | `mv <syncfolder>/test-file.txt <syncfolder>/renamed.txt` | `Renamed on Drive: renamed.txt` (old) |
+| 5 | **Rename file** | `mv <syncfolder>/test-file.txt <syncfolder>/renamed.txt` | `Renamed on Drive: renamed.txt` |
 | 6 | **Rename folder** | `mv <syncfolder>/test-folder <syncfolder>/folder-renamed` | `Folder renamed: 'test-folder' → 'folder-renamed'` |
 | 7 | **Delete file** | `rm <syncfolder>/renamed.txt` | `Review held` → (wait 2 cycles) → `Exclude or restore, verify Drive file retained` |
 | 8 | **Delete folder** | `rm -rf <syncfolder>/folder-renamed` | Keep the Drive folder and check child files separately |
@@ -203,7 +203,7 @@ Run each test sequentially, waiting ~35s between tests for a full poll cycle. Ve
 - **Logs**: `tail -100 %APPDATA%\SyncIt\logs\syncit-<date>.log` — check for errors, successful operations
 - **Activity DB**: Query `activity.db` for records matching all ActivityType values: Upload, Download, Renamed, FolderCreated, Deleted
 - **Echo detection**: After each upload, the next poll cycle should show `Skipping remote change ... revision unchanged (own upload echo)`
-- **Deletion safety**: File deletions must go through validation → journal → grace period (2 cycles) → execute. Files without baselines are rejected.
+- **Deletion safety**: Removing a local file must keep the Drive copy through both cycles and hold review for exclusion or restore. Trashing a test file manually in Drive must go through validation, journal and two grace cycles before an unchanged local copy can move to local trash. Files without baselines are rejected.
 
 ## Common Pitfalls
 
@@ -225,7 +225,7 @@ Run each test sequentially, waiting ~35s between tests for a full poll cycle. Ve
 - **Cloud Files sync root cleanup**: Always clean up stale sync root registrations from our provider prefix on startup. Multiple overlapping registrations (e.g. parent + subfolder roots from a failed experiment) cause `UnauthorizedAccessException` on `Register`. Enumerate via `GetCurrentSyncRoots()`, unregister any matching our provider ID prefix before registering.
 - **FolderBrowserDialog hangs on UI thread**: The COM-based dialog can deadlock with the WinForms message pump. Run it on a dedicated STA thread with `thread.SetApartmentState(ApartmentState.STA)`.
 - **OAuth account picker**: `GoogleWebAuthorizationBroker.AuthorizeAsync` auto-selects the last Google account. To force the account picker, use a custom `GoogleAuthorizationCodeFlow` with `Prompt = "select_account"` on the `Initializer`. Note: `"consent"` forces re-consent but may auto-select the same account — use `"select_account"` to force the account chooser. The dedicated `Prompt` property on `GoogleAuthorizationCodeFlow.Initializer` is preferred over `UserDefinedQueryParams`.
-- **State DB reset on account/folder change**: Stale `state.db` records from a previous account or folder cause phantom deletion detections (files exist in baseline but not locally → treated as "deleted locally" → trashed from Drive). Always reset state DBs when switching accounts or changing the sync folder.
+- **State DB reset on account/folder change**: Stale `state.db` records from a previous account or folder cause phantom deletion detections (files exist in baseline but not locally → treated as "deleted locally" and held unnecessarily for review). Always reset state DBs when switching accounts or changing the sync folder.
 - **SQLite connection pooling**: `Microsoft.Data.Sqlite` pools connections internally. Call `SqliteConnection.ClearAllPools()` before deleting `.db` files, otherwise you get "file in use" errors even after disposing all store objects.
 - **DriveFolderCache pollution**: The Changes API returns changes across ALL of Google Drive, not just the sync folder. Folder entries from changes outside the sync tree can pollute the cache, causing `GetRelativePathAsync` to resolve paths like `My Drive/folder/file.txt` instead of just `file.txt`. The `My Drive/` path rejection in `RunSyncCycleAsync` is a safety net for this.
 - **Config watcher stale captures**: Event handler lambdas in `ConfigReloaded` must use instance fields (`_driveService`, `_engineCts.Token`) rather than captured locals from the startup scope. After account switch, the original captured references are stale/cancelled.

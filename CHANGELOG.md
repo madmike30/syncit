@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Preserve unrelated local files across Workspace export collisions, restarts and rescans.
 - Reset cloud exclusions when a pair changes scope. Report occupied Workspace exports without blocking later Drive changes or replacing local files.
 - Apply advanced preferences to the latest file so an open dialog cannot roll back a completed safety review.
 - Commit cloud exclusions against current settings under one writer lock. Preserve them across concurrent decisions and stale settings windows.
