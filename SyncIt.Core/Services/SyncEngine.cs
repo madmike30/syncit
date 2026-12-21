@@ -629,6 +629,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 return true;
             }
 
+            var removals = new List<DeletionRecord>();
             foreach (var change in changes)
             {
                 if (_deletionCoordinator.FrozenCount > 0)
@@ -640,7 +641,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (change.File is null || change.File.Trashed == true || change.Removed == true)
                 {
                     if (change.FileId is not null)
-                        await HandleRemoteDeleteAsync(change.FileId, change.File?.Trashed == true, pair, ct);
+                        await HandleRemoteDeleteAsync(change.FileId, change.File?.Trashed == true, pair, removals, ct);
                     continue;
                 }
 
@@ -662,6 +663,8 @@ public sealed partial class SyncEngine : ISyncEngine
                 await HandleRemoteChangeAsync(change.File, relativePath, pair, ct);
             }
 
+            // Journal the entire page before advancing its checkpoint, with only one review.
+            if (removals.Count > 0) await _deletionCoordinator.SubmitAsync(pair, removals, ct);
             await _stateStore.SavePageTokenAsync(pair.Id, newToken);
 
             // Execute any approved deletions
@@ -1004,6 +1007,12 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private async Task HandleLocalChangeAsync(ChangeEvent ev, SyncPair pair, CancellationToken ct)
     {
+        if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is { } old &&
+            !_globFilter.IsIncluded(old, pair))
+        {
+            // Moving out of an exclusion must not move the cloud-only source.
+            ev = ev with { Kind = ChangeKind.Created, OldRelativePath = null };
+        }
         var absolutePath = PathHelper.ToAbsolute(pair.LocalPath, ev.RelativePath);
 
         // Directory events: create the folder on Drive, log, and return
@@ -1402,7 +1411,7 @@ public sealed partial class SyncEngine : ISyncEngine
         await DownloadRemoteFileAsync(file, relativePath, pair, ct);
     }
 
-    private async Task HandleRemoteDeleteAsync(string driveFileId, bool confirmedTrash, SyncPair pair, CancellationToken ct)
+    private async Task HandleRemoteDeleteAsync(string driveFileId, bool confirmedTrash, SyncPair pair, List<DeletionRecord> removals, CancellationToken ct)
     {
         if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair)) return; // backup only: never delete on the PC
         // Find by driveFileId since we only have the ID, not the path
@@ -1441,7 +1450,7 @@ public sealed partial class SyncEngine : ISyncEngine
             TriggerReason = confirmedTrash ? "DeletedRemotely" : "RemovedFromDriveView",
         };
 
-        await _deletionCoordinator.SubmitAsync(pair, new[] { deletion }, ct);
+        removals.Add(deletion);
     }
 
     // -------------------------------------------------------------------------

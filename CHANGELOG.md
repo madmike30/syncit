@@ -1,6 +1,8 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Package the candidate installer and identical executable for one day after branch CI. Check desktop sign-in configuration without starting the app.
+- Preserve excluded Drive sources on local rename and journal a page of Drive removals together.
 - Verify content before local trash even if timestamps changed. Keep edited files.
 - Allow recovery while an empty root remains halted. Apply exclusions to retained engines and recognize tracked folder deletes.
 - Preserve new local files during remote-only downloads. Keep watcher events visible on failed restores and process approved children before their parent.

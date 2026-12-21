@@ -18,6 +18,13 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // Packaging smoke check. No config, log, account access or sync startup.
+        if (args is ["--check-built-in-client"])
+        {
+            Environment.ExitCode = OAuthClientResolver.HasBuiltInClient ? 0 : 1;
+            return;
+        }
+
         // ─── Explorer right-click commands: hand over to the running instance ─────────
         if (args.Length >= 3 && args[0] == "--shell")
         {

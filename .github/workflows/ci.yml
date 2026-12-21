@@ -19,3 +19,44 @@ jobs:
         run: dotnet build SyncIt.sln -c Release --no-restore
       - name: Test
         run: dotnet test SyncIt.sln -c Release --no-build --verbosity normal
+
+  candidate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/syncit-safety' && github.repository == 'madmike30/syncit'
+    needs: build-test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Publish the Windows candidate
+        env:
+          SYNCIT_GOOGLE_CLIENT_ID: ${{ secrets.SYNCIT_GOOGLE_CLIENT_ID }}
+          SYNCIT_GOOGLE_CLIENT_SECRET: ${{ secrets.SYNCIT_GOOGLE_CLIENT_SECRET }}
+        shell: pwsh
+        run: |
+          if (!$env:SYNCIT_GOOGLE_CLIENT_ID -or !$env:SYNCIT_GOOGLE_CLIENT_SECRET) { throw 'Missing desktop client' }
+          dotnet publish SyncIt.App/SyncIt.App.csproj -c Release -r win-x64 -o publish --self-contained true -p:PublishSingleFile=true -p:IncludeAllContentForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=None
+      - name: Check client and package the tested executable
+        shell: pwsh
+        run: |
+          $smoke = Start-Process -FilePath .\publish\SyncIt.exe -ArgumentList '--check-built-in-client' -PassThru -Wait -WindowStyle Hidden
+          if ($smoke.ExitCode -ne 0) { throw 'Desktop client check failed' }
+          $version = ([xml](Get-Content Directory.Build.props -Raw)).Project.PropertyGroup.Version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc /DAppVersion=$version /DSourceExe=..\publish\SyncIt.exe installer\SyncIt.iss
+          if ($LASTEXITCODE) { throw 'Installer build failed' }
+          Copy-Item publish/SyncIt.exe dist/SyncIt.exe
+          Get-ChildItem dist/*.exe | ForEach-Object { "$((Get-FileHash $_.FullName).Hash)  $($_.Name)" } | Set-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SyncIt-Windows-RC
+          path: |
+            dist/SyncIt-*-setup.exe
+            dist/SyncIt.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1

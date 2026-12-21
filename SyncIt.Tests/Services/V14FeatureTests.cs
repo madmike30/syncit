@@ -242,7 +242,7 @@ public sealed class V14FeatureTests
     // ── Engine behaviour ────────────────────────────────────────────────
     private sealed record H(SyncEngine Engine, Mock<IGoogleDriveService> Drive, IFileStateStore Store, Mock<IDeletionCoordinator> Del, SyncPair Pair, SyncConfig Config);
 
-    private static async Task<H> Engine(string root, Action<SyncPair>? setup = null)
+    private static async Task<H> Engine(string root, Action<SyncPair>? setup = null, IGlobFilter? filter = null)
     {
         var pair = TestHelpers.CreateTestSyncPair();
         pair.LocalPath = root;
@@ -257,7 +257,7 @@ public sealed class V14FeatureTests
         var journal = await TestHelpers.CreateInMemoryDeletionJournalAsync();
         var safety = new DeletionSafetyValidator(config, store, journal, NullLogger<DeletionSafetyValidator>.Instance);
         var engine = new SyncEngine(pair, config, drive.Object, store, new Mock<IConflictResolver>().Object, del.Object,
-            glob.Object, new ChangeQueue(), safety, new AtomicFileWriter(NullLogger<AtomicFileWriter>.Instance),
+            filter ?? glob.Object, new ChangeQueue(), safety, new AtomicFileWriter(NullLogger<AtomicFileWriter>.Instance),
             NullLogger<SyncEngine>.Instance);
         return new H(engine, drive, store, del, pair, config);
     }
@@ -285,7 +285,9 @@ public sealed class V14FeatureTests
         var h = await Engine(temp.Path, p => p.Mode = SyncMode.BackupOnly);
         await File.WriteAllTextAsync(Path.Combine(temp.Path, "keep.txt"), "x");
         await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote, RelativePath = "keep.txt", DriveFileId = "d1" });
-        await Invoke(h.Engine, "HandleRemoteDeleteAsync", "d1", confirmedTrash, h.Pair, CancellationToken.None);
+        var batch = new List<DeletionRecord>();
+        await Invoke(h.Engine, "HandleRemoteDeleteAsync", "d1", confirmedTrash, h.Pair, batch, CancellationToken.None);
+        batch.Should().BeEmpty();
         File.Exists(Path.Combine(temp.Path, "keep.txt")).Should().BeTrue();
         h.Del.Verify(d => d.SubmitAsync(It.IsAny<SyncPair>(), It.IsAny<IReadOnlyList<DeletionRecord>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -313,6 +315,24 @@ public sealed class V14FeatureTests
         h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(l =>
             l.Count == 1 && l[0].DriveFileId == "fold" && l[0].Side == SyncSide.Remote && l[0].TriggerReason == "FolderDeletedLocally"),
             It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task RenamingOutOfExclusion_NeverMovesCloudSource()
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path, p => p.CloudOnlyPaths = ["private"], new GlobFilter());
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "private/file.txt", DriveFileId = "cloud" });
+        var target = Path.Combine(temp.Path, "file.txt");
+        h.Drive.Setup(d => d.UploadFileAsync(target, "file.txt", It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>())).ReturnsAsync(new DriveFile { Id = "new" });
+        await File.WriteAllTextAsync(target, "new");
+        File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddMinutes(-1));
+        await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Renamed,
+            RelativePath = "file.txt", OldRelativePath = "private/file.txt" }, h.Pair, CancellationToken.None);
+        h.Drive.Invocations.Should().NotContain(i => i.Method.Name == "MoveFileAsync" || i.Method.Name == "TrashFileAsync");
+        await h.Engine.DisposeAsync();
     }
 
     [Fact]

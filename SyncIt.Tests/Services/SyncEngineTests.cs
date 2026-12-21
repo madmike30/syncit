@@ -217,6 +217,33 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task MultipleDriveRemovals_AreJournaledTogetherBeforeCheckpoint()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        var changes = new[] { "one", "two" }.Select(id =>
+            new Google.Apis.Drive.v3.Data.Change { FileId = id, Removed = true }).ToArray();
+        foreach (var c in changes)
+        {
+            var record = TestHelpers.CreateFileRecord(relativePath: c.FileId, side: SyncSide.Remote);
+            record.DriveFileId = c.FileId;
+            _mockStateStore.Setup(s => s.GetRecordByDriveFileIdAsync(_pair.Id, SyncSide.Remote, c.FileId)).ReturnsAsync(record);
+        }
+        _mockDrive.Setup(d => d.ListChangesAsync("old", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Google.Apis.Drive.v3.Data.Change>)changes, "new"));
+        var sequence = new MockSequence();
+        _mockDeletionCoordinator.InSequence(sequence).Setup(d => d.SubmitAsync(_pair,
+            It.Is<IReadOnlyList<DeletionRecord>>(rows => rows.Count == 2), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _mockStateStore.InSequence(sequence).Setup(s => s.SavePageTokenAsync(_pair.Id, "new")).Returns(Task.CompletedTask);
+        await _engine.TriggerSyncAsync(CancellationToken.None);
+        _mockDeletionCoordinator.Verify(d => d.SubmitAsync(_pair, It.Is<IReadOnlyList<DeletionRecord>>(rows => rows.Count == 2),
+            It.IsAny<CancellationToken>()), Times.Once);
+        _mockStateStore.Verify(s => s.SavePageTokenAsync(_pair.Id, "new"), Times.Once);
+    }
+
+    [Fact]
     public async Task RemoteFailure_DoesNotAdvanceChangeToken()
     {
         _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");
