@@ -91,7 +91,7 @@ internal static class VerifiedFileMove
     // A sharing violation or cross-volume destination must never fall back to a path-based move.
     internal static async Task<string?> TryMoveAsync(string path, Func<string> destinationPath,
         string expectedHash, Action<Action> commit, CancellationToken ct, string? expectedIdentity = null,
-        string? protectedPath = null)
+        string? protectedPath = null, Func<Task<bool>>? beforeCommit = null)
     {
         const uint readAndDelete = 0x80000000 | 0x00010000;
         const uint openExisting = 3;
@@ -107,6 +107,8 @@ internal static class VerifiedFileMove
         var destination = Path.GetFullPath(destinationPath());
         using var parent = PinnedDirectory.Open(Path.GetDirectoryName(destination)!);
         using var staging = protectedPath is null ? null : PinnedDirectory.Open(Path.GetDirectoryName(protectedPath)!);
+        // Verify remote state after hashing while still holding this exact file.
+        if (beforeCommit != null && (!await beforeCommit() || !MatchesPath(handle, path))) return null;
         ct.ThrowIfCancellationRequested();
         try
         {

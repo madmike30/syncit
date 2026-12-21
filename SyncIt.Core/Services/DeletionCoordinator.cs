@@ -214,10 +214,14 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
     private async Task<string?> TrashUnchangedLocalAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
     {
         if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair) || string.IsNullOrEmpty(del.DriveFileId)) return null;
-        var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
-        // A removal could be lost access. Only a reviewed removal may proceed on a 404.
-        if (remote is null ? del.TriggerReason != "RemovedFromDriveView" :
-            remote.Trashed != true || remote.Id != del.DriveFileId) return null;
+        async Task<bool> StillRemovedAsync()
+        {
+            var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
+            // A removal could be lost access. Only a reviewed removal may proceed on a 404.
+            return remote is null ? del.TriggerReason == "RemovedFromDriveView" :
+                remote.Trashed == true && remote.Id == del.DriveFileId;
+        }
+        if (!await StillRemovedAsync()) return null;
         var source = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
         if (ExportedFiles.IsExportOf(source) || source?.DriveFileId != del.DriveFileId || source.ModifiedUtc != del.ModifiedUtc) return null;
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
@@ -225,7 +229,8 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
         if (del.LocalIdentity is null || del.LocalIdentity != baseline.LocalIdentity || string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
         return await _trashManager.MoveVerifiedAsync(pair.Id, path, del.RelativePath, baseline.ContentHash,
-            move => _atomicWriter.CommitMove(path, null, move), ct, del.LocalIdentity, requireMainStreamOnly: true);
+            move => _atomicWriter.CommitMove(path, null, move), ct, del.LocalIdentity, requireMainStreamOnly: true,
+            beforeCommit: StillRemovedAsync);
     }
 
     public async Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct = default)

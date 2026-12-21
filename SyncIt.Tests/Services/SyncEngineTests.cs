@@ -124,6 +124,8 @@ public sealed class SyncEngineTests : IAsyncLifetime
     {
         using var root = new TempDirectory();
         _pair.LocalPath = root.Path;
+        _mockDrive.Setup(d => d.EnsureFolderPathAsync(_pair.RemoteFolderId, "new", It.IsAny<CancellationToken>()))
+            .ReturnsAsync("new-folder-id");
         Directory.CreateDirectory(Path.Combine(root.Path, "new", "empty"));
         File.WriteAllText(Path.Combine(root.Path, "new", "child.txt"), "test");
         _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns((string path, SyncPair _) => path != "old");

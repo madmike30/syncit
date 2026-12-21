@@ -46,6 +46,35 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LocalTrash_RechecksAfterHashAndKeepsRestoredDriveFile(bool lostAccess)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        var path = Path.Combine(root.Path, "returned.txt");
+        await File.WriteAllTextAsync(path, "original");
+        var item = TestHelpers.CreateDeletionRecord(relativePath: "returned.txt");
+        item.TriggerReason = lostAccess ? "RemovedFromDriveView" : "DeletedRemotely";
+        item.DriveFileId = "drive-id";
+        var local = TestHelpers.CreateFileRecord(relativePath: item.RelativePath, contentHash: await HashHelper.ComputeMd5Async(path));
+        local.LocalIdentity = VerifiedFileMove.ReadIdentity(path);
+        var remote = TestHelpers.CreateFileRecord(relativePath: item.RelativePath, side: SyncSide.Remote, modifiedUtc: item.ModifiedUtc);
+        remote.DriveFileId = item.DriveFileId;
+        await _stateStore.UpsertRecordAsync(local);
+        await _stateStore.UpsertRecordAsync(remote);
+        _mockDrive.SetupSequence(d => d.GetFileAsync("drive-id", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(lostAccess ? null : new Google.Apis.Drive.v3.Data.File { Id = "drive-id", Trashed = true })
+            .ReturnsAsync(new Google.Apis.Drive.v3.Data.File { Id = "drive-id", Trashed = false });
+        await _coordinator.SubmitAsync(_pair, [item]);
+        if (lostAccess) await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
+        for (int i = 0; i < 3; i++) await _coordinator.ExecuteApprovedAsync(_pair);
+        _mockDrive.Verify(d => d.GetFileAsync("drive-id", It.IsAny<CancellationToken>()), Times.Exactly(2));
+        File.ReadAllText(path).Should().Be("original");
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
+    }
+
     [Fact]
     public async Task SubmitAsync_UnderThreshold_RecordsWithGracePeriod()
     {

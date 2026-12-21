@@ -1,6 +1,8 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Recheck Drive trash or lost access after verifying local bytes, before committing the local trash move.
+- Recheck per-pair holds at Drive write attempts after metadata lookups and inside retries.
 - Share one upload and update path, recheck review holds after waiting for a transfer slot and replay paused watcher events.
 - Recheck the live Drive path and version after a Restore transfer and before publishing the staged file.
 - Reserve only the reviewed Drive ID, release its old name for reuse and resolve live ancestors before restoring.

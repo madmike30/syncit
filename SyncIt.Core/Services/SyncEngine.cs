@@ -1027,7 +1027,7 @@ public sealed partial class SyncEngine : ISyncEngine
             }
             else if (!tracked.Contains(rel))
             {
-                await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, rel.Replace('/', Path.DirectorySeparatorChar), ct);
+                if (await EnsureDriveFolderAsync(pair, rel, null, ct) is null) return;
                 await RememberFolderAsync(pair, rel);
                 LogActivity(ActivityType.FolderCreated, rel, details: "Folder synced to Drive");
                 _logger.LogInformation("Folder created on Drive: {Path}", rel);
@@ -1288,8 +1288,7 @@ public sealed partial class SyncEngine : ISyncEngine
         {
             if (ev.Kind == ChangeKind.Created)
             {
-                if (DelayWrite(ev)) return;
-                await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, ev.RelativePath.Replace('/', Path.DirectorySeparatorChar), ct);
+                if (await EnsureDriveFolderAsync(pair, ev.RelativePath, ev, ct) is null) return;
                 await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
                 await RememberFolderAsync(pair, ev.RelativePath);
                 LogActivity(ActivityType.FolderCreated, ev.RelativePath);
@@ -1297,9 +1296,7 @@ public sealed partial class SyncEngine : ISyncEngine
             }
             else if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is not null)
             {
-                if (DelayWrite(ev)) return;
-                // Folder rename: create new folder path on Drive
-                await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, ev.RelativePath.Replace('/', Path.DirectorySeparatorChar), ct);
+                if (await EnsureDriveFolderAsync(pair, ev.RelativePath, ev, ct) is null) return;
                 await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
                 await RememberFolderAsync(pair, ev.RelativePath);
                 LogActivity(ActivityType.Renamed, ev.RelativePath, details: $"Folder renamed from {ev.OldRelativePath}");
@@ -1388,12 +1385,13 @@ public sealed partial class SyncEngine : ISyncEngine
             // Also covers case-only renames ("report.pdf" -> "Report.pdf").
             var newName   = Path.GetFileName(ev.RelativePath);
             var newParent = Path.GetDirectoryName(ev.RelativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
-            if (DelayWrite(ev)) return;
             var newParentId = newParent.Length > 0
-                ? await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, newParent, ct)
+                ? await EnsureDriveFolderAsync(pair, newParent, ev, ct)
                 : pair.RemoteFolderId;
-            if (DelayWrite(ev)) return;
-            var moved = await _driveService.MoveFileAsync(movedBaseline.DriveFileId, newName, newParentId, ct);
+            if (newParentId is null) return;
+            var moved = await DriveWriteGuard.RunAsync(() => DelayWrite(ev), () =>
+                _driveService.MoveFileAsync(movedBaseline.DriveFileId, newName, newParentId, ct));
+            if (moved is null) return;
 
             // Re-key baselines: remove the old path first (matters for case-only renames).
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, ev.OldRelativePath);
@@ -1470,6 +1468,10 @@ public sealed partial class SyncEngine : ISyncEngine
             await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, watcher: ev);
         }
     }
+
+    private Task<string?> EnsureDriveFolderAsync(SyncPair pair, string path, ChangeEvent? watcher, CancellationToken ct) =>
+        DriveWriteGuard.RunAsync(() => DelayWrite(watcher), () =>
+            _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, path.Replace('/', Path.DirectorySeparatorChar), ct));
 
     private bool DelayWrite(ChangeEvent? watcher)
     {
@@ -1855,8 +1857,9 @@ public sealed partial class SyncEngine : ISyncEngine
         var fileName   = Path.GetFileName(relativePath);
         var parentRel  = Path.GetDirectoryName(relativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
         var parentId   = existingDriveFileId is null && parentRel.Length > 0
-            ? await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, parentRel, ct)
+            ? await EnsureDriveFolderAsync(pair, parentRel, watcher, ct)
             : pair.RemoteFolderId;
+        if (parentId is null) return false;
 
         // Look before creating: if Drive already has a file with this name here (no baseline yet,
         // e.g. after a reset, a crash mid-upload, or another device), reuse it instead of
@@ -1903,9 +1906,14 @@ public sealed partial class SyncEngine : ISyncEngine
             if (DelayWrite(watcher) || pair.KeepsDriveItem(existingDriveFileId) ||
                 !_globFilter.IsIncluded(relativePath, pair)) return false;
             var progress = TransferTracker.Start(pair.Id, relativePath, TransferDirection.Upload, fileSize);
-            var uploaded   = existingDriveFileId is not null
-                ? await _driveService.UpdateFileAsync(existingDriveFileId, absolutePath, mimeType, progress, ct)
-                : await _driveService.UploadFileAsync(absolutePath, fileName, parentId, mimeType, progress, ct);
+            var uploaded = await DriveWriteGuard.RunAsync(() => DelayWrite(watcher), () => existingDriveFileId is not null
+                ? _driveService.UpdateFileAsync(existingDriveFileId, absolutePath, mimeType, progress, ct)
+                : _driveService.UploadFileAsync(absolutePath, fileName, parentId, mimeType, progress, ct));
+            if (uploaded is null)
+            {
+                TransferTracker.Fail(pair.Id, relativePath, "Paused for review.");
+                return false;
+            }
             var localMeta  = new FileInfo(absolutePath);
 
             await _stateStore.SaveTransferAsync(BuildRemoteRecord(pair.Id, relativePath, uploaded), new FileRecord

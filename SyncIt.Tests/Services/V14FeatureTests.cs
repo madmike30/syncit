@@ -431,6 +431,31 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task DriveWriteGuard_RespectsPairHoldAfterLookupWithoutAffectingAnotherPair()
+    {
+        var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = false;
+        var writes = 0;
+        async Task<string> Write()
+        {
+            await lookup.Task;
+            DriveWriteGuard.Check();
+            Interlocked.Increment(ref writes);
+            return "sent";
+        }
+        var waiting = DriveWriteGuard.RunAsync(() => held, Write);
+        var other = DriveWriteGuard.RunAsync(() => false, Write);
+        held = true;
+        lookup.SetResult();
+        (await waiting).Should().BeNull();
+        (await other).Should().Be("sent");
+        writes.Should().Be(1);
+        held = false;
+        (await DriveWriteGuard.RunAsync(() => held, Write)).Should().Be("sent");
+        writes.Should().Be(2);
+    }
+
+    [Fact]
     public async Task QueuedUpdate_DoesNotWriteDuringReviewAndReplaysOnce()
     {
         using var root = new TempDirectory();

@@ -12,6 +12,32 @@ using DriveFile = Google.Apis.Drive.v3.Data.File;
 
 namespace SyncIt.Core.Services;
 
+// One Drive client may serve several pairs. Carry the calling pair's guard
+// across awaits and retries without storing it on the shared client.
+internal static class DriveWriteGuard
+{
+    private sealed class HeldException : Exception;
+    private static readonly AsyncLocal<Func<bool>?> Blocked = new();
+
+    public static void Check()
+    {
+        if (Blocked.Value?.Invoke() == true) throw new HeldException();
+    }
+
+    public static async Task<T?> RunAsync<T>(Func<bool> blocked, Func<Task<T>> write) where T : class
+    {
+        var previous = Blocked.Value;
+        Blocked.Value = blocked;
+        try
+        {
+            Check();
+            return await write();
+        }
+        catch (HeldException) { return null; }
+        finally { Blocked.Value = previous; }
+    }
+}
+
 /// <summary>
 /// Google Drive API v3 client wrapper.
 /// All calls are wrapped with Polly retry for transient failures (429, 503, network errors).
@@ -337,6 +363,7 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
                 if (progress is not null)
                     request.ProgressChanged += p => progress.Report(p.BytesSent);
 
+                DriveWriteGuard.Check();
                 var uploadProgress = await request.UploadAsync(ct);
                 if (uploadProgress.Status != UploadStatus.Completed)
                     throw new IOException($"Upload failed: {uploadProgress.Status} — {uploadProgress.Exception?.Message}");
@@ -370,6 +397,7 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
                 if (progress is not null)
                     request.ProgressChanged += p => progress.Report(p.BytesSent);
 
+                DriveWriteGuard.Check();
                 var uploadProgress = await request.UploadAsync(ct);
                 if (uploadProgress.Status != UploadStatus.Completed)
                     throw new IOException($"Update upload failed: {uploadProgress.Status} — {uploadProgress.Exception?.Message}");
@@ -511,7 +539,11 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
             request.AddParents = newParentId;
             if (oldParents.Count > 0) request.RemoveParents = string.Join(",", oldParents);
         }
-        return await _retryPolicy.ExecuteAsync(() => request.ExecuteAsync(ct));
+        return await _retryPolicy.ExecuteAsync(() =>
+        {
+            DriveWriteGuard.Check();
+            return request.ExecuteAsync(ct);
+        });
     }
 
     public async Task<DriveFile?> GetFileAsync(string fileId, CancellationToken ct = default)
@@ -614,6 +646,7 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
                     var req = _drive.Files.Create(folder);
                     DriveRequestScope.Apply(req, SharedDriveId);
                     req.Fields = "id,name,parents";
+                    DriveWriteGuard.Check();
                     return req.ExecuteAsync(ct);
                 });
 
