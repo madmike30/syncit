@@ -265,6 +265,28 @@ public sealed class V14FeatureTests
     private static Task Invoke(object target, string method, params object?[] args) =>
         (Task)target.GetType().GetMethod(method, BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(target, args)!;
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DriveMove_PreservesEditedOrExcludedLocalCopy(bool excluded)
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path, p => p.CloudOnlyPaths = excluded ? ["private"] : [], new GlobFilter());
+        Directory.CreateDirectory(Path.Combine(temp.Path, "private"));
+        var old = Path.Combine(temp.Path, "private", "old.txt");
+        await File.WriteAllTextAsync(old, "edited locally");
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local,
+            RelativePath = "private/old.txt", ContentHash = excluded ? await HashHelper.ComputeMd5Async(old) : "older" });
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "private/old.txt", DriveFileId = "id" });
+        var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain", Size = 0,
+            ModifiedTimeDateTimeOffset = DateTime.UtcNow };
+        await Invoke(h.Engine, "HandleRemoteChangeAsync", file, "new.txt", h.Pair, CancellationToken.None);
+        File.ReadAllText(old).Should().Be("edited locally");
+        File.Exists(Path.Combine(temp.Path, "new.txt")).Should().BeTrue();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task BackupOnly_RemoteChangeIsNotDownloaded()
     {

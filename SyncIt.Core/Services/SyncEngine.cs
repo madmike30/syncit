@@ -1276,7 +1276,7 @@ public sealed partial class SyncEngine : ISyncEngine
         // Windows treats both names as the same file, so the normal rename path missed it.
         if (file.Id is not null &&
             await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id) is { } byId &&
-            PathKey.IsCaseOnlyChange(byId.RelativePath, relativePath))
+            _globFilter.IsIncluded(byId.RelativePath, pair) && PathKey.IsCaseOnlyChange(byId.RelativePath, relativePath))
         {
             var oldAbs = PathHelper.ToAbsolute(pair.LocalPath, byId.RelativePath);
             if (IOFile.Exists(oldAbs))
@@ -1325,14 +1325,25 @@ public sealed partial class SyncEngine : ISyncEngine
             {
                 _logger.LogInformation("Remote rename detected: '{Old}' → '{New}'", oldRemote.RelativePath, relativePath);
                 var oldLocalPath = PathHelper.ToAbsolute(pair.LocalPath, oldRemote.RelativePath);
-                if (IOFile.Exists(oldLocalPath))
+                // Materialize the destination without replacing a local file that arrived concurrently.
+                // Keep excluded sources intact. Retire only a verified unchanged copy, recoverably.
+                await DownloadNewRemoteItemAsync(file, relativePath, pair, ct);
+                if (!IOFile.Exists(localAbsPath) ||
+                    (await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath))?.DriveFileId != file.Id)
+                    return;
+                if (_globFilter.IsIncluded(oldRemote.RelativePath, pair) && IOFile.Exists(oldLocalPath) &&
+                    await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, oldRemote.RelativePath) is
+                        { IsDeleted: false, ContentHash: { Length: > 0 } hash })
                 {
-                    _atomicWriter.SuppressPath(oldLocalPath);
-                    IOFile.Delete(oldLocalPath);
+                    var trash = new LocalTrashManager(_config.LocalTrashPath,
+                        Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalTrashManager>.Instance);
+                    await trash.MoveVerifiedAsync(pair.Id, oldLocalPath, oldRemote.RelativePath, hash,
+                        () => _atomicWriter.SuppressPath(oldLocalPath), ct);
                 }
                 await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, oldRemote.RelativePath);
                 await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Local, oldRemote.RelativePath);
                 LogActivity(ActivityType.Renamed, relativePath, details: $"Renamed from {oldRemote.RelativePath}");
+                return;
             }
         }
 

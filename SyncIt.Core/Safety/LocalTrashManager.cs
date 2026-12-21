@@ -54,6 +54,16 @@ public sealed class LocalTrashManager
         const uint openExisting = 3;
         using var handle = CreateFileW(path, readAndDelete, FileShare.Read, IntPtr.Zero, openExisting, 0, IntPtr.Zero);
         if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        // A symlink or junction may resolve to an unrelated file. Check the actual open handle,
+        // not a second path lookup. Normal Cloud Files placeholders resolve to their own path.
+        var resolved = new System.Text.StringBuilder(32768);
+        var length = GetFinalPathNameByHandleW(handle, resolved, (uint)resolved.Capacity, 0);
+        if (length == 0 || length >= resolved.Capacity) return null;
+        var expected = Path.GetFullPath(path);
+        if (!expected.StartsWith(@"\\?\", StringComparison.Ordinal))
+            expected = expected.StartsWith(@"\\", StringComparison.Ordinal)
+                ? @"\\?\UNC\" + expected[2..] : @"\\?\" + expected;
+        if (!string.Equals(resolved.ToString(), expected, StringComparison.OrdinalIgnoreCase)) return null;
         using var file = new FileStream(handle, FileAccess.Read);
         var hash = await System.Security.Cryptography.MD5.HashDataAsync(file, ct);
         if (!string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase)) return null;
@@ -76,6 +86,9 @@ public sealed class LocalTrashManager
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
         IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, System.Text.StringBuilder name, uint size, uint flags);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle file, int type, byte[] info, int size);

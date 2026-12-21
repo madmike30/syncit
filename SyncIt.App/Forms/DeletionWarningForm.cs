@@ -71,6 +71,17 @@ internal sealed class DeletionWarningForm : Form
             var button = new Button { Text = text, AutoSize = true, Padding = new Padding(6, 3, 6, 3) };
             button.Click += (_, _) =>
             {
+                if (action == ReviewAction.Keep)
+                {
+                    var folders = _selected.Where(r => r.TriggerReason == "FolderDeletedLocally")
+                        .Select(r => r.RelativePath.TrimEnd('/') + "/").ToArray();
+                    if (folders.Length > 0 && records.Any(r => !_selected.Contains(r) &&
+                        folders.Any(f => r.RelativePath.StartsWith(f, StringComparison.OrdinalIgnoreCase))))
+                    {
+                        MessageBox.Show(this, "Review the held files inside this folder before excluding it.", "SyncIt");
+                        return;
+                    }
+                }
                 if (action == ReviewAction.Trash && MessageBox.Show(this,
                     $"Move exactly {Selection.Length:N0} selected items to trash? Review the target column first.",
                     "Confirm deletion", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)

@@ -94,7 +94,7 @@ public sealed class DeletionJournal : IDisposable
         cmd.CommandText = """
             UPDATE deletion_records SET status=@cancelled
             WHERE sync_pair_id=@pair AND status IN (@pending,@frozen)
-              AND EXISTS (SELECT 1 FROM deletion_scopes WHERE pair_id=@pair AND scope<>@scope);
+              AND NOT EXISTS (SELECT 1 FROM deletion_scopes WHERE pair_id=@pair AND scope=@scope);
             INSERT INTO deletion_scopes(pair_id,scope) VALUES(@pair,@scope)
             ON CONFLICT(pair_id) DO UPDATE SET scope=excluded.scope;
             """;

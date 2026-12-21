@@ -150,6 +150,23 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task LocalTrash_NeverMovesTargetOfRedirectedPath()
+    {
+        using var root = new TempDirectory();
+        using var outside = new TempDirectory();
+        var target = Path.Combine(outside.Path, "unrelated.txt");
+        var link = Path.Combine(root.Path, "link.txt");
+        await File.WriteAllTextAsync(target, "identical");
+        File.CreateSymbolicLink(link, target);
+        var trash = new LocalTrashManager(root.Path, NullLogger<LocalTrashManager>.Instance);
+        var moved = await trash.MoveVerifiedAsync("pair", link, "link.txt", await HashHelper.ComputeMd5Async(link),
+            () => throw new InvalidOperationException("must not suppress a refused move"), CancellationToken.None);
+        moved.Should().BeNull();
+        File.ReadAllText(target).Should().Be("identical");
+        File.Exists(link).Should().BeTrue();
+    }
+
+    [Fact]
     public async Task LocalTrash_VerifiesAndMovesThroughOneLockedHandle()
     {
         using var root = new TempDirectory();
@@ -163,6 +180,15 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         }, CancellationToken.None);
         File.ReadAllText(moved!).Should().Be("original");
         File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task FirstBinding_CancelsLegacyDecisionsWithoutScope()
+    {
+        await _journal.RecordAsync(TestHelpers.CreateDeletionRecord(side: SyncSide.Remote));
+        await _journal.RecordAsync(TestHelpers.CreateDeletionRecord(side: SyncSide.Local) with { Status = DeletionStatus.Frozen });
+        await _journal.BindScopeAsync(_pair);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
     }
 
     [Fact]
