@@ -1572,16 +1572,27 @@ public sealed partial class SyncEngine : ISyncEngine
     private async Task DownloadNewRemoteItemAsync(DriveFile file, string relativePath, SyncPair pair, CancellationToken ct)
     {
         // The local scan may predate a long user review. Never replace a file created since then.
+        if (!_globFilter.IsIncluded(relativePath, pair) || !SyncModePolicy.AllowsDownload(pair)) return;
         var path = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
-        if (Path.Exists(path) || !_globFilter.IsIncluded(relativePath, pair)) return;
-        try
+        if (!Path.Exists(path))
         {
-            await DownloadRemoteFileAsync(file, relativePath, pair, ct, restore: true);
+            try
+            {
+                await DownloadRemoteFileAsync(file, relativePath, pair, ct, restore: true);
+                return;
+            }
+            catch (IOException ex) when (IsAlreadyExists(ex) && Path.Exists(path))
+            {
+                // Publication lost a create-only race. Report it just like an early collision.
+            }
         }
-        catch (IOException) when (IOFile.Exists(path))
-        {
-            _logger.LogInformation("Local item appeared during download. Leaving it for the watcher.");
-        }
+
+        if (file.MimeType == "application/vnd.google-apps.folder" && Directory.Exists(path)) return;
+        if (GoogleDocExportMap.IsGoogleDoc(file.MimeType))
+            await ReportOccupiedExportAsync(pair, relativePath);
+        else
+            await ReportCollisionAsync(pair, relativePath,
+                "Download skipped because the local path exists. Review both copies and rename the Drive item to a unique name to retry.");
     }
 
     private async Task DownloadRemoteFileAsync(
@@ -1679,8 +1690,7 @@ public sealed partial class SyncEngine : ISyncEngine
                     await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime,
                         ct, overwrite: false, beforeCreate: !restore && Path.Exists(outputPath) ? PreservePreviousAsync : null);
                 }
-                catch (IOException ex) when (!restore && (ex is ExportCollisionException ||
-                    ex.HResult == unchecked((int)0x80070050) || ex.HResult == unchecked((int)0x800700B7)))
+                catch (IOException ex) when (!restore && (ex is ExportCollisionException || IsAlreadyExists(ex)))
                 {
                     TransferTracker.Fail(pair.Id, relativePath, "Export destination changed.");
                     await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
@@ -1765,10 +1775,16 @@ public sealed partial class SyncEngine : ISyncEngine
         return string.Equals(await HashHelper.ComputeMd5Async(path, ct), local.ContentHash, StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task ReportOccupiedExportAsync(SyncPair pair, string relativePath)
+    private static bool IsAlreadyExists(IOException ex) =>
+        ex.HResult == unchecked((int)0x80070050) || ex.HResult == unchecked((int)0x800700B7);
+
+    private Task ReportOccupiedExportAsync(SyncPair pair, string relativePath) =>
+        pair.ExportGoogleDocs ? ReportCollisionAsync(pair, relativePath,
+            "Export skipped because the local path exists. Rename the document in Drive to a unique name to retry.")
+            : Task.CompletedTask;
+
+    private async Task ReportCollisionAsync(SyncPair pair, string relativePath, string message)
     {
-        if (!pair.ExportGoogleDocs) return;
-        const string message = "Export skipped because the local path exists. Rename the document in Drive to a unique name to retry.";
         _logger.LogWarning("{Path}: {Reason}", relativePath, message);
         if (_activityLog is not null)
             await _activityLog.RecordAsync(new ActivityRecord

@@ -275,6 +275,42 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task NewRemoteItem_OccupiedAfterInventory_PreservesAndReports(bool workspace, bool duringTransfer)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        var relative = workspace ? "notes.docx" : "notes.txt";
+        var path = Path.Combine(root.Path, relative);
+        _mockGlobFilter.Setup(f => f.IsIncluded(relative, _pair)).Returns(true);
+        var file = new Google.Apis.Drive.v3.Data.File
+        {
+            Id = "id", Name = "notes", MimeType = workspace ? GoogleDocExportMap.DocMime : "text/plain"
+        };
+        if (!duringTransfer) await File.WriteAllTextAsync(path, "mine");
+        void Transfer(Stream target)
+        {
+            Assert.True(duringTransfer);
+            File.WriteAllText(path, "mine");
+            target.Write("cloud"u8);
+        }
+        _mockDrive.Setup(d => d.ExportGoogleDocAsync("id", It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => Transfer(stream)).Returns(Task.CompletedTask);
+        _mockDrive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => Transfer(stream)).Returns(Task.CompletedTask);
+        var dispatch = typeof(SyncEngine).GetMethod("DownloadNewRemoteItemAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await (Task)dispatch.Invoke(_engine, [file, relative, _pair, CancellationToken.None])!;
+        File.ReadAllText(path).Should().Be("mine");
+        _mockStateStore.Verify(s => s.UpsertRecordAsync(It.IsAny<FileRecord>()), Times.Never);
+        _activity.Verify(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error &&
+            r.RelativePath == relative && r.Details!.Contains("unique name")), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ExpiredCheckpoint_ReportsLegacyExportOrRefreshesVerifiedCopyBeforeAdvancing(bool proven)
