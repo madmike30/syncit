@@ -15,7 +15,7 @@ See [syncit.example.json](syncit.example.json) for a complete annotated example.
 | `localTrashPath` | string | `%APPDATA%\SyncIt\.syncit-trash` | Directory for local trash (deleted files) |
 | `overlayDbPath` | string | `%APPDATA%\SyncIt\overlay-state.db` | Path to the Explorer overlay state database |
 | `pollIntervalSeconds` | int | `30` | How often (seconds) to poll Google Drive for remote changes |
-| `maxDeletionsPerCycle` | int | `10` | If more than this many files would be deleted in one cycle, freeze all deletions and require user approval |
+| `maxDeletionsPerCycle` | int | `50` | If more than this many files would be deleted in one cycle, freeze all deletions and require user approval |
 | `deletionGraceCycles` | int | `2` | Number of sync cycles a deletion waits before executing. At 30s poll interval, default = ~60s grace period |
 | `pipeName` | string | `SyncItIpc` | Named pipe name for tray↔service IPC. Only change if you have a naming conflict |
 | `syncPairs` | array | `[]` | List of sync pair configurations (see below) |
@@ -148,23 +148,14 @@ SyncIt has built-in safeguards against accidental mass deletions:
 
 | Setting | Default | Purpose |
 |---------|---------|---------|
-| `maxDeletionsPerCycle` | `10` | Freeze threshold — if more than this many files would be deleted, freeze all deletions |
+| `maxDeletionsPerCycle` | `50` | Freeze threshold — if more than this many files would be deleted, freeze all deletions |
 | `deletionGraceCycles` | `2` | Grace period — deletions wait this many poll cycles before executing |
 
 ### How It Works
 
-1. A file is deleted (locally or remotely)
-2. SyncIt verifies the file exists in the sync baseline (prevents phantom deletes)
-3. The deletion enters a grace period (default ~60s)
-4. If more than `maxDeletionsPerCycle` deletions are pending, ALL deletions are frozen
-5. The tray shows a warning notification — user must approve or cancel
-6. Deleted files go to `.syncit-trash/` (local) or Drive Trash (remote) — recoverable for 30 days
+A missing tracked local file pauses sync for review. **Keep & exclude** leaves its Drive copy intact. **Restore** downloads the current Drive copy. Local folder removals also leave their Drive folders intact. Use Drive itself to remove cloud items.
 
-### Adjusting for Your Needs
-
-- **More cautious**: Set `maxDeletionsPerCycle` to `5` and `deletionGraceCycles` to `5`
-- **Less cautious**: Set `maxDeletionsPerCycle` to `50` and `deletionGraceCycles` to `1`
-- **Disable freeze**: Set `maxDeletionsPerCycle` to `999999` (grace period still applies)
+The threshold and grace period apply to eligible local removals after a confirmed Drive trash event. They cannot enable automatic Drive deletion or bypass review of a missing local file. SyncIt verifies the local file identity and content before moving it to local trash on the same volume. Protected copies are excluded from automatic cleanup.
 
 ## Minimal Configuration
 

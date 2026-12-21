@@ -352,7 +352,7 @@ public sealed partial class SyncEngine : ISyncEngine
         }
         // A selected child may have created its parent during an earlier restore.
         if (!folder || !Directory.Exists(path))
-            await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true);
+            await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true, explicitRestore: true);
         var restored = folder ? Directory.Exists(path) : IOFile.Exists(path);
         if (!restored) throw new IOException("Restore could not be verified.");
         // Finish each successful file before attempting the next or observing shutdown.
@@ -677,7 +677,14 @@ public sealed partial class SyncEngine : ISyncEngine
                 _logger.LogWarning("Drive change token expired for pair {Id}; running a full rescan.", pair.Id);
                 var freshToken = await _driveService.GetStartPageTokenAsync(ct);
                 SetState(SyncState.Syncing, "Rescanning...");
+                // Discover missing tracked files before any parallel transfer, not
+                // halfway through the remote-only batch. An interrupted scan must
+                // keep its old token so the entire inventory is retried on resume.
+                if (await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Local) > 0)
+                    await ReconcileLocalChangesAsync(pair, ct, reviewOnly: true);
+                if (_deletionCoordinator.FrozenCount > 0) return false;
                 await InitialSyncAsync(pair, ct);
+                if (_deletionCoordinator.FrozenCount > 0) return false;
                 await _stateStore.SavePageTokenAsync(pair.Id, freshToken);
                 LogActivity(ActivityType.Info, "", details: "Full rescan after Drive change history expired");
                 await _stateStore.SetLastSyncTimeAsync(pair.Id, DateTime.UtcNow);
@@ -808,6 +815,7 @@ public sealed partial class SyncEngine : ISyncEngine
         var remoteNames = new HashSet<string>(remoteFiles.Keys, PathKey.Comparer);
         _logger.LogInformation("Initial sync: found {Remote} remote files for pair '{Id}'.", remoteFiles.Count, pair.Id);
 
+        if (_deletionCoordinator.FrozenCount > 0) return;
         // Collect local files and categorize them
         var localFiles = new HashSet<string>(PathKey.Comparer);
         var toUpload = new List<(string absPath, string rel)>();
@@ -843,6 +851,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             localFiles.Add(rel);
 
+            if (_deletionCoordinator.FrozenCount > 0) return;
             if (!remoteFiles.ContainsKey(rel))
             {
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, rel.Replace('/', Path.DirectorySeparatorChar), ct);
@@ -856,17 +865,18 @@ public sealed partial class SyncEngine : ISyncEngine
             toBothExist.Count, toUpload.Count, remoteFiles.Count(r => !localFiles.Contains(r.Key)));
 
         await Parallel.ForEachAsync(toBothExist, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token));
+            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token); });
 
         // Upload local-only files (parallel, bounded concurrency)
         await Parallel.ForEachAsync(toUpload, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => await UploadLocalFileAsync(item.absPath, item.rel, pair, token));
+            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await UploadLocalFileAsync(item.absPath, item.rel, pair, token); });
 
         // Download remote-only files (parallel, bounded concurrency)
         var toDownload = remoteFiles.Where(r => !localFiles.Contains(r.Key)).ToList();
         await Parallel.ForEachAsync(toDownload, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token));
+            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token); });
 
+        if (_deletionCoordinator.FrozenCount > 0) return;
         // Batch-set all synced files and folders to Synced overlay state (background: thousands of files
         // must not delay "engine started")
         if (_overlayStore is not null)
@@ -1052,12 +1062,12 @@ public sealed partial class SyncEngine : ISyncEngine
         // Process both-exist (hash compare, parallel)
         await Parallel.ForEachAsync(toBothExist,
             new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token));
+            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token); });
 
         // Upload truly new files (parallel)
         await Parallel.ForEachAsync(toUpload,
             new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => await UploadLocalFileAsync(item.absPath, item.rel, pair, token));
+            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await UploadLocalFileAsync(item.absPath, item.rel, pair, token); });
 
         // Download remote-only files (files on Drive but not locally)
         var localRels = new HashSet<string>(newLocalFiles.Select(f => f.rel), PathKey.Comparer);
@@ -1077,7 +1087,7 @@ public sealed partial class SyncEngine : ISyncEngine
             _logger.LogInformation("Reconciliation: {Download} remote-only files to download.", toDownloadNew.Count);
             await Parallel.ForEachAsync(toDownloadNew,
                 new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-                async (item, token) => await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token));
+                async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token); });
         }
     }
 
@@ -1526,7 +1536,7 @@ public sealed partial class SyncEngine : ISyncEngine
             {
                 try
                 {
-                    await DownloadRemoteFileAsync(file, relativePath, pair, ct, restore: true);
+                    if (!await DownloadRemoteFileAsync(file, relativePath, pair, ct, restore: true)) return;
                 }
                 catch (IOException ex) when (IsAlreadyExists(ex) && Path.Exists(localAbsPath))
                 {
@@ -1705,6 +1715,7 @@ public sealed partial class SyncEngine : ISyncEngine
         await _transferSlim.WaitAsync(ct);
         try
         {
+            if (_deletionCoordinator.FrozenCount > 0) return;
             var fileSize = new FileInfo(absolutePath).Length;
             var progress = TransferTracker.Start(pair.Id, relativePath, TransferDirection.Upload, fileSize);
             await SetOverlayAsync(relativePath, OverlaySyncState.Syncing, ct);
@@ -1944,7 +1955,8 @@ public sealed partial class SyncEngine : ISyncEngine
         Google.Apis.Drive.v3.Data.File file,
         string relativePath,
         SyncPair pair,
-        CancellationToken ct, bool restore = false, FileRecord? conflictLocal = null, bool conflictCopy = false)
+        CancellationToken ct, bool restore = false, FileRecord? conflictLocal = null, bool conflictCopy = false,
+        bool explicitRestore = false)
     {
         if (!SyncModePolicy.AllowsDownload(pair))
         {
@@ -2002,6 +2014,7 @@ public sealed partial class SyncEngine : ISyncEngine
         await _transferSlim.WaitAsync(ct);
         try
         {
+            if (!explicitRestore && _deletionCoordinator.FrozenCount > 0) return false;
             var totalBytes = file.Size ?? 0;
             if (!restore && !conflictCopy && await HoldMissingTrackedAsync(file, relativePath, pair, ct))
                 return false;
@@ -2068,6 +2081,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             async Task StageAsync(string temporary)
             {
+                if (!explicitRestore && _deletionCoordinator.FrozenCount > 0) throw new ReviewPendingException();
                 if (conflictCopy) return;
                 var info = new FileInfo(temporary);
                 var staged = new FileRecord
@@ -2083,6 +2097,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 locked = true;
                 await _stateStore.StagePublicationAsync(new(BuildRemoteRecord(pair.Id, relativePath, file), staged), ct);
                 stagedIdentity = staged.LocalIdentity;
+                if (!explicitRestore && _deletionCoordinator.FrozenCount > 0) throw new ReviewPendingException();
                 if (previous != null) await PreservePreviousAsync();
             }
             var modified = file.ModifiedTimeDateTimeOffset?.UtcDateTime;
@@ -2138,6 +2153,11 @@ public sealed partial class SyncEngine : ISyncEngine
             _logger.LogInformation("Downloaded: {Path}", relativePath);
             return true;
         }
+        catch (ReviewPendingException)
+        {
+            TransferTracker.Fail(pair.Id, relativePath, "Paused for review.");
+            return false;
+        }
         catch (IOException ex) when (!restore && (ex is DownloadCollisionException || IsAlreadyExists(ex)))
         {
             TransferTracker.Fail(pair.Id, relativePath, "Download destination changed.");
@@ -2178,6 +2198,7 @@ public sealed partial class SyncEngine : ISyncEngine
     // Conflict resolution
     // -------------------------------------------------------------------------
 
+    private sealed class ReviewPendingException : Exception;
     private sealed class DownloadCollisionException : IOException;
 
     private async Task<bool> IsUnchangedExportAsync(SyncPair pair, string relativePath, string path,

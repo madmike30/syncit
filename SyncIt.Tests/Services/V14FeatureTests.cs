@@ -319,6 +319,31 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task ExpiredDriveCursor_MissingReviewPrecedesTransfersAndRetainsCheckpoint()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        File.WriteAllText(Path.Combine(root.Path, "unrelated.txt"), "pending upload");
+        foreach (var side in new[] { SyncSide.Remote, SyncSide.Local })
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                RelativePath = "missing.txt", DriveFileId = "id" });
+        var frozen = 0;
+        h.Del.SetupGet(d => d.FrozenCount).Returns(() => frozen);
+        h.Del.Setup(d => d.SubmitAsync(h.Pair, It.IsAny<IReadOnlyList<DeletionRecord>>(), It.IsAny<CancellationToken>()))
+            .Callback<SyncPair, IReadOnlyList<DeletionRecord>, CancellationToken>((_, items, _) => frozen = items.Count)
+            .ReturnsAsync(true);
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Google.GoogleApiException("drive", "Page token expired") { HttpStatusCode = System.Net.HttpStatusCode.Gone });
+        h.Drive.Setup(d => d.GetStartPageTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("fresh");
+        await h.Engine.TriggerSyncAsync(default);
+        frozen.Should().Be(1);
+        h.Drive.Invocations.Select(x => x.Method.Name).Should().Equal("ListChangesAsync", "GetStartPageTokenAsync");
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("before");
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
     public async Task OverlappingSyncNow_WaitsForPriorCheckpointAndHonorsCancellation()
     {
         using var root = new TempDirectory();
@@ -464,7 +489,7 @@ public sealed class V14FeatureTests
                 DriveFileId = "id", DriveRevisionId = "one" });
             File.WriteAllText(path, "second edit");
             await Invoke(h.Engine, "DownloadRemoteFileAsync", file, name, h.Pair, CancellationToken.None, false,
-                new FileRecord { ContentHash = hash, LocalIdentity = VerifiedFileMove.ReadIdentity(path) }, false);
+                new FileRecord { ContentHash = hash, LocalIdentity = VerifiedFileMove.ReadIdentity(path) }, false, false);
         }
         else
         {

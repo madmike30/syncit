@@ -62,7 +62,7 @@ SyncIt will now:
 - Upload new/changed local files to Drive
 - Download new/changed Drive files to your local folder
 - Handle conflicts using your configured policy (default: last write wins)
-- Safely handle deletions with a grace period and threshold protection
+- Review missing tracked files before choosing whether to restore or exclude them
 
 ## How It Works
 
@@ -100,7 +100,7 @@ The tray menu shows account info, recent activity, and sync controls:
 
 SyncIt is **bidirectional**:
 
-- **Local changes** (file created, modified, renamed, deleted) are detected instantly via FileSystemWatcher and uploaded to Drive
+- **Local changes** are detected by FileSystemWatcher. Removing a local file or folder leaves the Drive copy intact.
 - **Remote changes** (files added/modified/deleted on Drive) are detected by polling the Drive Changes API every 30 seconds (configurable)
 
 ### Conflict Resolution
@@ -116,13 +116,12 @@ When the same file is changed on both sides between syncs, SyncIt resolves the c
 
 ### Deletion Safety
 
-SyncIt has a three-layer safety system to prevent accidental mass deletions:
+Removing a local file or folder keeps the Drive copy. Open the dashboard and select individual missing files for review.
 
-1. **Baseline verification** — Only files that exist in the sync baseline can be deleted
-2. **Grace period** — Deletions wait 2 sync cycles (~60s) before executing, giving you time to undo
-3. **Threshold freeze** — If more than 10 files would be deleted at once, ALL deletions are frozen and the tray shows a warning. You must explicitly approve or cancel them
+- **Keep & exclude** leaves the file in Drive and excludes the path from sync.
+- **Restore** downloads the current Drive copy to the missing local path.
 
-Deleted files are moved to `%APPDATA%\SyncIt\.syncit-trash\` (local) or Google Drive's Trash (remote), so they're recoverable for 30 days.
+To delete cloud items, use Drive directly. After a confirmed Drive trash event, SyncIt can move the verified, unchanged local copy to local trash on the same volume. Protected recovery copies are not automatically pruned.
 
 ## Large File Handling
 
@@ -220,10 +219,8 @@ When `exportGoogleDocs` is `true` (default), Google Docs/Sheets/Slides are autom
 - Check that the file isn't excluded by glob patterns
 - Check that the file is under the configured `maxFileSizeBytes` limit (default 5GB)
 
-### "Deletion Frozen" warning
-- This means more than 10 files would be deleted at once
-- Click the balloon notification to review and approve/cancel
-- This is a safety feature to prevent accidental mass deletions
+### Sync paused for review
+Open the dashboard to review missing tracked files. A single missing file can require review. Check the selection before restoring or excluding files.
 
 ### Token expired
 - The tray will show an "Auth Required" notification
