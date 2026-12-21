@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Persist local Windows identity at sync. Preserve unverified originals during Drive renames, trash decisions and remote-wins conflict handling, including queued watcher events.
 - Report new download conflicts when a local path appears after inventory, including during transfer. Preserve the local file and record the recovery step before advancing.
 - On a full rescan, report occupied legacy Workspace copies or refresh changed proven exports before advancing the checkpoint.
 - Isolate verified moves outside retention before checking for concurrent named streams. Leave hard-linked files in place. Interrupted holds stay under Protected in local trash.

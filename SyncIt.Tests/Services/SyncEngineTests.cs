@@ -329,7 +329,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
             .ReturnsAsync(new FileRecord { DriveFileId = doc.Id, DriveRevisionId = "1", MimeType = doc.MimeType });
         _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative))
-            .ReturnsAsync(new FileRecord { DriveFileId = proven ? doc.Id : null, ContentHash = await HashHelper.ComputeMd5Async(path) });
+            .ReturnsAsync(new FileRecord { DriveFileId = proven ? doc.Id : null, LocalIdentity = VerifiedFileMove.ReadIdentity(path), ContentHash = await HashHelper.ComputeMd5Async(path) });
         _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");
         _mockDrive.Setup(d => d.ListChangesAsync("old", It.IsAny<CancellationToken>()))
             .ThrowsAsync(new Google.GoogleApiException("drive", "Page token expired") { HttpStatusCode = System.Net.HttpStatusCode.Gone });
@@ -407,7 +407,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
         const string relative = "doc.docx";
         var path = Path.Combine(root.Path, relative);
         await File.WriteAllTextAsync(path, "old");
-        var local = new FileRecord { DriveFileId = "id", SizeBytes = 3,
+        var local = new FileRecord { DriveFileId = "id", SizeBytes = 3, LocalIdentity = VerifiedFileMove.ReadIdentity(path),
             ModifiedUtc = File.GetLastWriteTimeUtc(path), ContentHash = await HashHelper.ComputeMd5Async(path) };
         var modified = scenario is "before" or "during";
         if (scenario == "before") await File.WriteAllTextAsync(path, "own");

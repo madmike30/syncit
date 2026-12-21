@@ -18,6 +18,7 @@ public class FileRecord
 
     // A local Workspace export also records its source ID as proof of origin.
     public string? DriveFileId   { get; set; }
+    public string?   LocalIdentity { get; set; }
     public string? DriveRevisionId { get; set; }
 
     public long     SizeBytes    { get; set; }

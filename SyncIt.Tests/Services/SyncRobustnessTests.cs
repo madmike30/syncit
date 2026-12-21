@@ -72,7 +72,7 @@ public sealed class SyncRobustnessTests
         var abs = Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar));
         var fi = new FileInfo(abs);
         await store.UpsertRecordAsync(new FileRecord { SyncPairId = pairId, Side = SyncSide.Local, RelativePath = rel,
-            SizeBytes = fi.Length, ModifiedUtc = fi.LastWriteTimeUtc, ContentHash = Md5(content) });
+            LocalIdentity = VerifiedFileMove.ReadIdentity(abs), SizeBytes = fi.Length, ModifiedUtc = fi.LastWriteTimeUtc, ContentHash = Md5(content) });
         await store.UpsertRecordAsync(new FileRecord { SyncPairId = pairId, Side = SyncSide.Remote, RelativePath = rel,
             DriveFileId = driveId, DriveRevisionId = "rev-1", SizeBytes = fi.Length, ModifiedUtc = fi.LastWriteTimeUtc, ContentHash = Md5(content) });
     }
@@ -127,6 +127,25 @@ public sealed class SyncRobustnessTests
 
         VerifyNoUploads(h.Drive);
         (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "report.pdf"))!.DriveFileId.Should().Be("existing");
+    }
+
+    [Fact]
+    public async Task UntrackedLocalDraft_PreferRemoteCannotOverwriteOnWatcherOrRestart()
+    {
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "draft.txt");
+        await File.WriteAllTextAsync(path, "mine");
+        var cloud = new DriveFile { Id = "id", Name = "draft.txt", MimeType = "text/plain", Md5Checksum = Md5("theirs") };
+        var h = await CreateAsync(temp.Path);
+        h.Drive.Setup(d => d.FindFileAsync(h.Pair.RemoteFolderId, "draft.txt", It.IsAny<CancellationToken>())).ReturnsAsync(cloud);
+        h.Resolver.Setup(r => r.Resolve(It.IsAny<ConflictPolicyOptions>(), It.IsAny<ConflictContext>()))
+            .Returns(new ConflictResolutionAction { Outcome = ConflictOutcome.UseRemote });
+        await h.Engine.StartAsync(h.Pair, CancellationToken.None);
+        await h.Engine.DisposeAsync();
+        h.Resolver.Verify(r => r.Resolve(It.IsAny<ConflictPolicyOptions>(), It.IsAny<ConflictContext>()), Times.Once);
+        h.Drive.Verify(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()), Times.Never);
+        File.ReadAllText(path).Should().Be("mine");
+        (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "draft.txt")).Should().BeNull();
     }
 
     [Fact]

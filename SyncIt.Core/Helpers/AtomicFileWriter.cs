@@ -35,7 +35,7 @@ public sealed class AtomicFileWriter
     /// <param name="setModifiedTime">Set the file's last-write time after rename.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <exception cref="InvalidDataException">MD5 mismatch after download.</exception>
-    public async Task WriteAsync(
+    public async Task<string?> WriteAsync(
         Stream      sourceStream,
         string      targetPath,
         string?     expectedMd5,
@@ -84,6 +84,7 @@ public sealed class AtomicFileWriter
             // Stage and verify first. A guarded refresh moves the verified old version aside
             // and then creates exclusively, so an intervening save always wins.
             if (beforeCreate != null) await beforeCreate();
+            var identity = VerifiedFileMove.ReadIdentity(tempPath);
             File.Move(tempPath, targetPath, overwrite);
 
             // Set cooldown window — FSW events arriving within 5 seconds are suppressed
@@ -91,6 +92,7 @@ public sealed class AtomicFileWriter
             _recentWrites[targetPath] = cooldownExpiry;
 
             _logger.LogDebug("Atomically wrote {Path}", targetPath);
+            return identity;
         }
         catch
         {
@@ -115,7 +117,7 @@ public sealed class AtomicFileWriter
     /// The callback receives a FileStream to write into (no MemoryStream intermediary).
     /// Critical for large files (50MB+) to avoid heap pressure.
     /// </summary>
-    public async Task WriteFromCallbackAsync(
+    public async Task<string?> WriteFromCallbackAsync(
         Func<Stream, Task> writeAction,
         string      targetPath,
         string?     expectedMd5,
@@ -158,10 +160,12 @@ public sealed class AtomicFileWriter
             if (setModifiedTime.HasValue)
                 File.SetLastWriteTimeUtc(tempPath, setModifiedTime.Value);
 
+            var identity = VerifiedFileMove.ReadIdentity(tempPath);
             File.Move(tempPath, targetPath, overwrite);
 
             _recentWrites[targetPath] = DateTimeOffset.UtcNow.Add(CooldownWindow);
             _logger.LogDebug("Atomically wrote {Path} (streamed)", targetPath);
+            return identity;
         }
         catch
         {

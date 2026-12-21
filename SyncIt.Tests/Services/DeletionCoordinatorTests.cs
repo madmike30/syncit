@@ -453,6 +453,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         item.DriveFileId = "missing";
         var local = TestHelpers.CreateFileRecord(relativePath: name, contentHash: await HashHelper.ComputeMd5Async(path),
             modifiedUtc: File.GetLastWriteTimeUtc(path));
+        local.LocalIdentity = VerifiedFileMove.ReadIdentity(path);
         local.SizeBytes = new FileInfo(path).Length;
         var remote = TestHelpers.CreateFileRecord(relativePath: name, side: SyncSide.Remote, modifiedUtc: item.ModifiedUtc);
         remote.DriveFileId = item.DriveFileId;

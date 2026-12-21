@@ -60,6 +60,14 @@ public sealed class FileStateStore : IFileStateStore
             ) STRICT;
             """, ct);
 
+        // A pre-upgrade record cannot prove which Windows file was synchronized.
+        await using (var columns = conn.CreateCommand())
+        {
+            columns.CommandText = "SELECT COUNT(*) FROM pragma_table_info('file_records') WHERE name='local_identity'";
+            if (Convert.ToInt32(await columns.ExecuteScalarAsync(ct)) == 0)
+                await ExecuteNonQueryAsync(conn, "ALTER TABLE file_records ADD COLUMN local_identity TEXT", ct);
+        }
+
         await ExecuteNonQueryAsync(conn, """
             CREATE INDEX IF NOT EXISTS idx_records_pair_side
             ON file_records (sync_pair_id, side);
@@ -112,12 +120,13 @@ public sealed class FileStateStore : IFileStateStore
         cmd.CommandText = """
             INSERT INTO file_records
                 (sync_pair_id, side, relative_path, drive_file_id, drive_revision,
-                 size_bytes, modified_utc, content_hash, is_deleted, mime_type, recorded_utc)
+                 size_bytes, modified_utc, content_hash, is_deleted, mime_type, recorded_utc, local_identity)
             VALUES
-                (@pair, @side, @path, @driveId, @rev, @size, @mtime, @hash, @deleted, @mime, @rec)
+                (@pair, @side, @path, @driveId, @rev, @size, @mtime, @hash, @deleted, @mime, @rec, @identity)
             ON CONFLICT(sync_pair_id, side, relative_path) DO UPDATE SET
                 drive_file_id  = excluded.drive_file_id,
                 drive_revision = excluded.drive_revision,
+                local_identity = excluded.local_identity,
                 size_bytes     = excluded.size_bytes,
                 modified_utc   = excluded.modified_utc,
                 content_hash   = excluded.content_hash,
@@ -341,6 +350,7 @@ public sealed class FileStateStore : IFileStateStore
         ContentHash     = r.IsDBNull(7) ? null : r.GetString(7),
         IsDeleted       = r.GetInt32(8) == 1,
         MimeType        = r.IsDBNull(9) ? null : r.GetString(9),
+        LocalIdentity   = r["local_identity"] as string,
         RecordedUtc     = DateTime.Parse(r.GetString(10), null, System.Globalization.DateTimeStyles.RoundtripKind),
     };
 
@@ -350,6 +360,7 @@ public sealed class FileStateStore : IFileStateStore
         cmd.Parameters.AddWithValue("@side",    (int)r.Side);
         cmd.Parameters.AddWithValue("@path",    r.RelativePath);
         cmd.Parameters.AddWithValue("@driveId", (object?)r.DriveFileId   ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@identity", (object?)r.LocalIdentity ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@rev",     (object?)r.DriveRevisionId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@size",    r.SizeBytes);
         cmd.Parameters.AddWithValue("@mtime",   r.ModifiedUtc.ToString("O"));

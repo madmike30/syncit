@@ -223,7 +223,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
         if (baseline is null || baseline.IsDeleted) return null;
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
-        if (del.LocalIdentity is null || string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
+        if (del.LocalIdentity is null || del.LocalIdentity != baseline.LocalIdentity || string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
         return await _trashManager.MoveVerifiedAsync(pair.Id, path, del.RelativePath, baseline.ContentHash,
             move => _atomicWriter.CommitMove(path, null, move), ct, del.LocalIdentity, requireMainStreamOnly: true);
     }
