@@ -1747,14 +1747,14 @@ public sealed partial class SyncEngine : ISyncEngine
                     var name = await _driveService.GetRelativePathAsync(item.DriveId, pair.RemoteFolderId, ct);
                     if (name is null) continue;
                     var destination = GetRemoteSyncRelativePath(incoming, name);
-                    if (!_globFilter.IsIncluded(destination, pair)) continue;
+                    if (destination.StartsWith("My Drive/", StringComparison.OrdinalIgnoreCase) ||
+                        destination.StartsWith("My Drive\\", StringComparison.OrdinalIgnoreCase) ||
+                        !_globFilter.IsIncluded(destination, pair)) continue;
+                    // A first download has no prior baseline to return to. Follow
+                    // the live ID to its new path using normal collision checks.
                     if (destination != item.Path)
-                    {
-                        if (await ReleaseRevertedMoveAsync(pair, item, destination, ct))
-                            await HandleRemoteChangeAsync(incoming, destination, pair, ct);
-                        continue;
-                    }
-                    if (Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, item.Path))) continue;
+                        await ReleaseRevertedMoveAsync(pair, item, destination, ct);
+                    else if (Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, item.Path))) continue;
                     await HandleRemoteChangeAsync(incoming, destination, pair, ct);
                     continue;
                 }

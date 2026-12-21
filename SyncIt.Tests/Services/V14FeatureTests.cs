@@ -435,6 +435,32 @@ public sealed class V14FeatureTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task InterruptedFirstDownload_FollowsLiveNameWithoutOverwritingDraft(bool occupied)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var target = Path.Combine(root.Path, "changed.txt");
+        if (occupied) File.WriteAllText(target, "mine");
+        var file = new DriveFile { Id = "id", Name = "changed.txt", MimeType = "text/plain", HeadRevisionId = "three",
+            Md5Checksum = HashHelper.ComputeMd5(new MemoryStream("new"u8.ToArray())) };
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(file.Name);
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.Write("new"u8))
+            .Returns(Task.CompletedTask);
+        await h.Store.DeferDownloadAsync(h.Pair.Id, new("id", "old.txt", NewDestination: true), default);
+        await Invoke(h.Engine, "RetryDeferredAsync", h.Pair, await h.Store.DeferredDownloadsAsync(h.Pair.Id, default),
+            Array.Empty<Change>(), CancellationToken.None);
+        File.ReadAllText(target).Should().Be(occupied ? "mine" : "new");
+        var pending = await h.Store.DeferredDownloadsAsync(h.Pair.Id, default);
+        if (occupied) pending.Should().ContainSingle(x => x.NewDestination && x.Path == file.Name);
+        else pending.Should().BeEmpty();
+        await h.Engine.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task InterruptedMissingTarget_ReleasesPublicationForReviewOrFirstDownload(bool tracked)
     {
         using var root = new TempDirectory();
