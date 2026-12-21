@@ -276,14 +276,16 @@ public sealed class V14FeatureTests
         h.Drive.Verify(d => d.DownloadFileAsync(It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<IProgress<long>?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
-    [Fact]
-    public async Task BackupOnly_RemoteDeleteNeverDeletesLocal()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BackupOnly_RemoteDeleteNeverDeletesLocal(bool confirmedTrash)
     {
         using var temp = new TempDirectory();
         var h = await Engine(temp.Path, p => p.Mode = SyncMode.BackupOnly);
         await File.WriteAllTextAsync(Path.Combine(temp.Path, "keep.txt"), "x");
         await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote, RelativePath = "keep.txt", DriveFileId = "d1" });
-        await Invoke(h.Engine, "HandleRemoteDeleteAsync", "d1", h.Pair, CancellationToken.None);
+        await Invoke(h.Engine, "HandleRemoteDeleteAsync", "d1", confirmedTrash, h.Pair, CancellationToken.None);
         File.Exists(Path.Combine(temp.Path, "keep.txt")).Should().BeTrue();
         h.Del.Verify(d => d.SubmitAsync(It.IsAny<SyncPair>(), It.IsAny<IReadOnlyList<DeletionRecord>>(), It.IsAny<CancellationToken>()), Times.Never);
     }

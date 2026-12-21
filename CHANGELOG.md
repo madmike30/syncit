@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Verify backup-only protection for both confirmed Drive trash and lost access.
 - Hold ambiguous Drive removals for explicit review and normalize Google document exports during recovery.
 - Never trash folders based on a missing startup path. Compare new files with Drive after a hold before processing live changes.
 - Verify Windows branch builds with an exact-revision CI gate and refresh the native SQLite bundle.
