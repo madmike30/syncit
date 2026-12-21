@@ -115,6 +115,7 @@ public sealed class InitialSyncAdoptionTests
         var local = await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Local, "Skill.docx");
         var remote = await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "Skill.docx");
         local!.ContentHash.Should().Be(Md5("content"));
+        local.LocalIdentity.Should().BeNull("matching content alone cannot authorize later moves");
         remote!.DriveFileId.Should().Be("d1");
     }
 

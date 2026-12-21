@@ -35,82 +35,11 @@ public sealed class AtomicFileWriter
     /// <param name="setModifiedTime">Set the file's last-write time after rename.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <exception cref="InvalidDataException">MD5 mismatch after download.</exception>
-    public async Task<string?> WriteAsync(
-        Stream      sourceStream,
-        string      targetPath,
-        string?     expectedMd5,
-        DateTime?   setModifiedTime,
-        CancellationToken ct = default, bool overwrite = true, Func<Task>? beforeCreate = null)
-    {
-        if (beforeCreate != null && overwrite) throw new ArgumentException("Guarded writes must be create-only.");
-        var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
-
-        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(targetPath)!);
-        try
-        {
-
-            // During a create-only download the destination still belongs to the user.
-            var farFuture = DateTimeOffset.UtcNow.AddMinutes(10);
-            _recentWrites[tempPath] = farFuture;
-            if (overwrite) _recentWrites[targetPath] = farFuture;
-
-            // Write to temp file
-            await using (var fileStream = new FileStream(
-                tempPath,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                useAsync: true))
-            {
-                await sourceStream.CopyToAsync(fileStream, 81920, ct);
-            }
-
-            // Verify MD5 if provided
-            if (expectedMd5 is not null)
-            {
-                var actualMd5 = HashHelper.ComputeMd5(tempPath);
-                if (!actualMd5.Equals(expectedMd5, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidDataException(
-                        $"MD5 mismatch for '{targetPath}': expected={expectedMd5} actual={actualMd5}");
-                }
-            }
-
-            // Set modified time BEFORE rename so FSW sees the correct time
-            if (setModifiedTime.HasValue)
-                File.SetLastWriteTimeUtc(tempPath, setModifiedTime.Value);
-
-            // Stage and verify first. A guarded refresh moves the verified old version aside
-            // and then creates exclusively, so an intervening save always wins.
-            if (beforeCreate != null) await beforeCreate();
-            var identity = VerifiedFileMove.ReadIdentity(tempPath);
-            File.Move(tempPath, targetPath, overwrite);
-
-            // Set cooldown window — FSW events arriving within 5 seconds are suppressed
-            var cooldownExpiry = DateTimeOffset.UtcNow.Add(CooldownWindow);
-            _recentWrites[targetPath] = cooldownExpiry;
-
-            _logger.LogDebug("Atomically wrote {Path}", targetPath);
-            return identity;
-        }
-        catch
-        {
-            // Clean up temp file on failure
-            if (File.Exists(tempPath))
-            {
-                try { File.Delete(tempPath); }
-                catch (Exception ex) { _logger.LogWarning(ex, "Failed to delete temp file {Path}", tempPath); }
-            }
-            throw;
-        }
-        finally
-        {
-            // Always remove temp path immediately (it no longer exists after rename)
-            _recentWrites.TryRemove(tempPath, out _);
-            // targetPath stays in the dict until cooldown expires — cleaned up by IsInProgress()
-        }
-    }
+    public Task<string?> WriteAsync(
+        Stream sourceStream, string targetPath, string? expectedMd5, DateTime? setModifiedTime,
+        CancellationToken ct = default, bool overwrite = true, Func<Task>? beforeCreate = null) =>
+        WriteFromCallbackAsync(output => sourceStream.CopyToAsync(output, 81920, ct),
+            targetPath, expectedMd5, setModifiedTime, ct, overwrite, beforeCreate);
 
     /// <summary>
     /// Write to <paramref name="targetPath"/> by streaming directly from a callback.
@@ -122,8 +51,9 @@ public sealed class AtomicFileWriter
         string      targetPath,
         string?     expectedMd5,
         DateTime?   setModifiedTime,
-        CancellationToken ct = default, bool overwrite = true)
+        CancellationToken ct = default, bool overwrite = true, Func<Task>? beforeCreate = null)
     {
+        if (beforeCreate != null && overwrite) throw new ArgumentException("Guarded writes must be create-only.");
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
 
         using var parent = PinnedDirectory.Open(Path.GetDirectoryName(targetPath)!);
@@ -161,6 +91,8 @@ public sealed class AtomicFileWriter
                 File.SetLastWriteTimeUtc(tempPath, setModifiedTime.Value);
 
             var identity = VerifiedFileMove.ReadIdentity(tempPath);
+            ct.ThrowIfCancellationRequested();
+            if (beforeCreate != null) await beforeCreate();
             File.Move(tempPath, targetPath, overwrite);
 
             _recentWrites[targetPath] = DateTimeOffset.UtcNow.Add(CooldownWindow);

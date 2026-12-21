@@ -442,6 +442,52 @@ public sealed class SyncEngineTests : IAsyncLifetime
         }
     }
 
+    [Theory]
+    [InlineData("replace")]
+    [InlineData("stream")]
+    [InlineData("unchanged")]
+    public async Task BinaryRefresh_ProtectsConcurrentSavesAndArchivesOnlyVerifiedBytes(string scenario)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _config.LocalTrashPath = Path.Combine(root.Path, "test-trash");
+        const string relative = "draft.txt";
+        var path = Path.Combine(root.Path, relative);
+        await File.WriteAllTextAsync(path, "old");
+        var local = new FileRecord { LocalIdentity = VerifiedFileMove.ReadIdentity(path), SizeBytes = 3,
+            ModifiedUtc = File.GetLastWriteTimeUtc(path), ContentHash = await HashHelper.ComputeMd5Async(path) };
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
+            .ReturnsAsync(new FileRecord { DriveFileId = "id", DriveRevisionId = "before" });
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative)).ReturnsAsync(local);
+        var file = new Google.Apis.Drive.v3.Data.File { Id = "id", Name = relative, MimeType = "text/plain",
+            HeadRevisionId = "after", Md5Checksum = HashHelper.ComputeMd5(new MemoryStream("new"u8.ToArray())) };
+        _mockDrive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) =>
+            {
+                if (scenario == "replace")
+                {
+                    File.WriteAllText(path + ".save", "own");
+                    File.Move(path + ".save", path, true);
+                }
+                if (scenario == "stream") File.WriteAllText(path + ":notes", "keep");
+                stream.Write("new"u8);
+            }).Returns(Task.CompletedTask);
+        var handler = typeof(SyncEngine).GetMethod("HandleRemoteChangeAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await (Task)handler.Invoke(_engine, [file, relative, _pair, CancellationToken.None])!;
+        if (scenario == "unchanged")
+        {
+            File.ReadAllText(path).Should().Be("new");
+            File.ReadAllText(Directory.GetFiles(_config.LocalTrashPath, relative, SearchOption.AllDirectories).Single()).Should().Be("old");
+            return;
+        }
+        File.ReadAllText(path).Should().Be(scenario == "replace" ? "own" : "old");
+        if (scenario == "stream") File.ReadAllText(path + ":notes").Should().Be("keep");
+        _mockStateStore.Verify(s => s.UpsertRecordAsync(It.IsAny<FileRecord>()), Times.Never);
+        _activity.Verify(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error &&
+            r.RelativePath == relative), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task MultipleDriveRemovals_AreJournaledTogetherBeforeCheckpoint()
     {

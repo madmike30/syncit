@@ -296,6 +296,28 @@ public sealed class V14FeatureTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoteIdentity_CannotClaimIndependentMatchingDestination(bool moved)
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path);
+        var target = Path.Combine(temp.Path, "new.txt");
+        await File.WriteAllTextAsync(target, "identical");
+        var hash = await HashHelper.ComputeMd5Async(target);
+        var identity = VerifiedFileMove.ReadIdentity(target);
+        if (moved)
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+                RelativePath = "old.txt", DriveFileId = "id", ContentHash = hash });
+        var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain", Md5Checksum = hash };
+        await Assert.ThrowsAsync<IOException>(() => Invoke(h.Engine, "HandleRemoteChangeAsync", file, "new.txt", h.Pair, CancellationToken.None));
+        VerifiedFileMove.ReadIdentity(target).Should().Be(identity);
+        foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
+            (await h.Store.GetRecordAsync(h.Pair.Id, side, "new.txt")).Should().BeNull();
+        await h.Engine.DisposeAsync();
+    }
+
+    [Theory]
     [InlineData("new.txt")]
     [InlineData("Old.txt")]
     public async Task DriveRename_IdenticalReplacementStaysAtOriginalPath(string name)

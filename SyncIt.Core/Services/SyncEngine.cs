@@ -1362,6 +1362,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 return;
             }
 
+            string? movedIdentity = null;
             if (moved && !Path.Exists(localAbsPath) && _globFilter.IsIncluded(old!.RelativePath, pair) &&
                 file.Md5Checksum is { Length: > 0 } hash)
             {
@@ -1370,15 +1371,16 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (IOFile.Exists(source) && tracked is { IsDeleted: false, LocalIdentity: not null } &&
                     string.Equals(tracked.ContentHash, hash, StringComparison.OrdinalIgnoreCase))
                 {
-                    await VerifiedFileMove.TryMoveAsync(source, () => localAbsPath, hash,
-                        move => _atomicWriter.CommitMove(source, localAbsPath, move), ct, tracked.LocalIdentity);
+                    if (await VerifiedFileMove.TryMoveAsync(source, () => localAbsPath, hash,
+                        move => _atomicWriter.CommitMove(source, localAbsPath, move), ct, tracked.LocalIdentity) is not null)
+                        movedIdentity = tracked.LocalIdentity;
                 }
             }
 
             if (Path.Exists(localAbsPath))
             {
-                var identity = VerifiedFileMove.ReadIdentity(localAbsPath);
-                if (!IOFile.Exists(localAbsPath) || string.IsNullOrEmpty(file.Md5Checksum) ||
+                if (movedIdentity is null || movedIdentity != VerifiedFileMove.ReadIdentity(localAbsPath) ||
+                    !IOFile.Exists(localAbsPath) || string.IsNullOrEmpty(file.Md5Checksum) ||
                     !string.Equals(await HashHelper.ComputeMd5Async(localAbsPath, ct), file.Md5Checksum,
                         StringComparison.OrdinalIgnoreCase))
                     throw new IOException($"Sync conflict: move or rename the existing local item '{relativePath}' to continue.");
@@ -1386,7 +1388,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 await _stateStore.UpsertRecordAsync(new FileRecord
                 {
                     SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = relativePath,
-                    LocalIdentity = identity, SizeBytes = info.Length, ModifiedUtc = info.LastWriteTimeUtc, ContentHash = file.Md5Checksum
+                    LocalIdentity = movedIdentity, SizeBytes = info.Length, ModifiedUtc = info.LastWriteTimeUtc, ContentHash = file.Md5Checksum
                 });
                 await _stateStore.UpsertRecordAsync(BuildRemoteRecord(pair.Id, relativePath, file));
             }
@@ -1509,13 +1511,12 @@ public sealed partial class SyncEngine : ISyncEngine
             var existingRemote = await _driveService.FindFileAsync(parentId, fileName, ct);
             if (existingRemote?.Id is not null)
             {
-                var identity = VerifiedFileMove.ReadIdentity(absolutePath);
                 var localHash = await HashHelper.ComputeMd5Async(absolutePath, ct);
                 var info = new FileInfo(absolutePath);
                 var localRecord = new FileRecord
                 {
                     SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = relativePath,
-                    LocalIdentity = identity, SizeBytes = info.Length, ModifiedUtc = info.LastWriteTimeUtc, ContentHash = localHash,
+                    SizeBytes = info.Length, ModifiedUtc = info.LastWriteTimeUtc, ContentHash = localHash,
                 };
                 if (string.Equals(localHash, existingRemote.Md5Checksum, StringComparison.OrdinalIgnoreCase))
                 {
@@ -1677,63 +1678,46 @@ public sealed partial class SyncEngine : ISyncEngine
             string? writtenIdentity;
             string? expectedMd5 = string.IsNullOrEmpty(file.Md5Checksum) ? null : file.Md5Checksum;
 
-            if (!string.IsNullOrEmpty(exportMime))
+            // Capture the synchronized version before any network wait. Never give a
+            // concurrent save to the transfer merely because it now occupies this path.
+            var previous = !restore && Path.Exists(outputPath)
+                ? await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath) : null;
+            var isExport = !string.IsNullOrEmpty(exportMime);
+            async Task PreservePreviousAsync()
             {
-                // Google Docs export — always small, use MemoryStream
+                if (previous is not { IsDeleted: false, ContentHash.Length: > 0, LocalIdentity: not null } ||
+                    string.IsNullOrEmpty(file.Id)) throw new DownloadCollisionException();
+                var source = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath);
+                if (source is not { IsDeleted: false } || source.DriveFileId != file.Id ||
+                    (isExport && previous.DriveFileId != file.Id)) throw new DownloadCollisionException();
+
+                var trash = new LocalTrashManager(_config.LocalTrashPath,
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalTrashManager>.Instance);
+                if (!trash.IsSameVolume(outputPath)) throw new DownloadCollisionException();
+                var archived = await trash.MoveVerifiedAsync(pair.Id, outputPath, relativePath, previous.ContentHash,
+                    move => _atomicWriter.CommitMove(outputPath, null, move), ct, previous.LocalIdentity, requireMainStreamOnly: true);
+                if (archived is null) throw new DownloadCollisionException();
+                ExportedFiles.ClearReadOnly(archived);
+            }
+
+            Func<Task>? beforeCreate = previous is null ? null : PreservePreviousAsync;
+            var modified = file.ModifiedTimeDateTimeOffset?.UtcDateTime;
+            if (isExport)
+            {
                 using var ms = new MemoryStream();
-                await _driveService.ExportGoogleDocAsync(file.Id, exportMime, ms, ct);
+                await _driveService.ExportGoogleDocAsync(file.Id, exportMime!, ms, ct);
                 ms.Position = 0;
                 expectedMd5 = HashHelper.ComputeMd5(ms);
                 ms.Position = 0;
-                async Task PreservePreviousAsync()
-                {
-                    var previous = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath);
-                    if (previous is not { IsDeleted: false, ContentHash.Length: > 0 } ||
-                        previous.LocalIdentity is null || previous.DriveFileId != file.Id || string.IsNullOrEmpty(file.Id))
-                        throw new ExportCollisionException();
-
-                    var trash = new LocalTrashManager(_config.LocalTrashPath,
-                        Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalTrashManager>.Instance);
-                    if (!trash.IsSameVolume(outputPath)) throw new ExportCollisionException();
-                    var archived = await trash.MoveVerifiedAsync(pair.Id, outputPath, relativePath, previous.ContentHash,
-                        move => _atomicWriter.CommitMove(outputPath, null, move), ct, previous.LocalIdentity, requireMainStreamOnly: true);
-                    if (archived is null) throw new ExportCollisionException();
-                    // Windows cannot prune a trash bucket containing a read-only export.
-                    // Clear the attribute only on the verified, archived copy.
-                    ExportedFiles.ClearReadOnly(archived);
-                }
-
-                try
-                {
-                    writtenIdentity = await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime,
-                        ct, overwrite: false, beforeCreate: !restore && Path.Exists(outputPath) ? PreservePreviousAsync : null);
-                }
-                catch (IOException ex) when (!restore && (ex is ExportCollisionException || IsAlreadyExists(ex)))
-                {
-                    TransferTracker.Fail(pair.Id, relativePath, "Export destination changed.");
-                    await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
-                    await ReportOccupiedExportAsync(pair, relativePath);
-                    return;
-                }
+                writtenIdentity = await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, modified,
+                    ct, overwrite: false, beforeCreate: beforeCreate);
                 if (pair.ExportReadOnly) ExportedFiles.MarkReadOnly(outputPath);
-            }
-            else if (totalBytes > 5 * 1024 * 1024)
-            {
-                // Large file (>5MB) — stream directly to temp file to avoid heap pressure
-                writtenIdentity = await _atomicWriter.WriteFromCallbackAsync(
-                    stream => _driveService.DownloadFileAsync(file.Id, stream, progress, ct),
-                    outputPath,
-                    expectedMd5,
-                    file.ModifiedTimeDateTimeOffset?.UtcDateTime,
-                    ct, overwrite: !restore);
             }
             else
             {
-                // Small file — use MemoryStream (fast path)
-                using var ms = new MemoryStream();
-                await _driveService.DownloadFileAsync(file.Id, ms, progress, ct);
-                ms.Position = 0;
-                writtenIdentity = await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct, overwrite: !restore);
+                writtenIdentity = await _atomicWriter.WriteFromCallbackAsync(
+                    stream => _driveService.DownloadFileAsync(file.Id, stream, progress, ct),
+                    outputPath, expectedMd5, modified, ct, overwrite: false, beforeCreate: beforeCreate);
             }
 
             // Update baseline records
@@ -1769,6 +1753,16 @@ public sealed partial class SyncEngine : ISyncEngine
             LogActivity(ActivityType.Download, relativePath, file.Size ?? 0);
             _logger.LogInformation("Downloaded: {Path}", relativePath);
         }
+        catch (IOException ex) when (!restore && (ex is DownloadCollisionException || IsAlreadyExists(ex)))
+        {
+            TransferTracker.Fail(pair.Id, relativePath, "Download destination changed.");
+            await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
+            if (!string.IsNullOrEmpty(exportMime))
+                await ReportOccupiedExportAsync(pair, relativePath);
+            else
+                await ReportCollisionAsync(pair, relativePath,
+                    "Local file preserved. Review both copies and rename the Drive item to a unique name to retry.");
+        }
         catch (Exception ex)
         {
             TransferTracker.Fail(pair.Id, relativePath, ex.Message);
@@ -1782,7 +1776,7 @@ public sealed partial class SyncEngine : ISyncEngine
     // Conflict resolution
     // -------------------------------------------------------------------------
 
-    private sealed class ExportCollisionException : IOException;
+    private sealed class DownloadCollisionException : IOException;
 
     private async Task<bool> IsUnchangedExportAsync(SyncPair pair, string relativePath, string path,
         string? driveId, CancellationToken ct)
@@ -1856,11 +1850,16 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
 
-        var identity = VerifiedFileMove.ReadIdentity(localAbsPath);
         var hash = await HashHelper.ComputeMd5Async(localAbsPath, ct);
         if (hash.Equals(remoteFile.Md5Checksum, StringComparison.OrdinalIgnoreCase))
         {
-            // Content identical — just record baseline, no transfer needed
+            // Equal bytes avoid transfers but do not grant ownership of an independent
+            // local file. Preserve only a binding established before this scan.
+            var prior = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath);
+            var priorRemote = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, relativePath);
+            var identity = prior is { IsDeleted: false, LocalIdentity: not null } &&
+                priorRemote is { IsDeleted: false } && priorRemote.DriveFileId == remoteFile.Id &&
+                prior.LocalIdentity == VerifiedFileMove.ReadIdentity(localAbsPath) ? prior.LocalIdentity : null;
             var localInfo = new FileInfo(localAbsPath);
             await _stateStore.UpsertRecordAsync(new FileRecord
             {

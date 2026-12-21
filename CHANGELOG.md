@@ -1,6 +1,8 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
+- Use one staged, create-only publication path for small and large Drive downloads and Workspace exports. Preserve concurrent saves and report conflicts before advancing.
 - Persist local Windows identity at sync. Preserve unverified originals during Drive renames, trash decisions and remote-wins conflict handling, including queued watcher events.
 - Report new download conflicts when a local path appears after inventory, including during transfer. Preserve the local file and record the recovery step before advancing.
 - On a full rescan, report occupied legacy Workspace copies or refresh changed proven exports before advancing the checkpoint.
