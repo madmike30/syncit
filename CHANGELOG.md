@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Commit cloud exclusions against current settings under one writer lock. Preserve them across concurrent decisions and stale settings windows.
 - Suppress only the matching watcher event after a successful local move. Failed moves leave edits visible.
 - Review missing tracked children on a single folder event. Keep cross-volume files intact and show manual-only notices. Preserve previous setup decisions for inspection without executing them.
 - Ignore atomic download rename notifications even before the destination cooldown starts.

@@ -24,6 +24,8 @@ public sealed partial class SyncItApp : ApplicationContext
     internal static readonly string ConfigPath =
         PathHelper.Expand(@"%APPDATA%\SyncIt\syncit.json");
 
+    internal static readonly SyncConfigFile SettingsFile = new(ConfigPath);
+
     private static readonly JsonSerializerOptions WriteOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -242,7 +244,7 @@ public sealed partial class SyncItApp : ApplicationContext
             {
                 // Account switch / disconnect restart engines themselves; a second restart from the
                 // file watcher is what created two engines for one folder in 1.1.0.
-                if (_suppressConfigReload) return;
+                if (_suppressConfigReload || SettingsFile.IsQuietSnapshot(newConfig)) return;
                 _ = Task.Run(async () =>
                 {
                     try
@@ -389,21 +391,10 @@ public sealed partial class SyncItApp : ApplicationContext
                 : null;
     }
 
-    private async Task SaveConfigQuietlyAsync(CancellationToken ct = default)
+    private Task SaveConfigQuietlyAsync(CancellationToken ct = default)
     {
-        _suppressConfigReload = true;
-        try
-        {
-            var temp = ConfigPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(_config, WriteOpts), ct);
-            ct.ThrowIfCancellationRequested();
-            File.Move(temp, ConfigPath, overwrite: true);
-        }
-        finally
-        {
-            // let the file watcher event (debounced) pass before re-enabling reloads
-            _ = Task.Delay(1500).ContinueWith(_ => _suppressConfigReload = false);
-        }
+        SettingsFile.Save(_config, quiet: true, ct: ct);
+        return Task.CompletedTask;
     }
 
     /// <summary>Signs in an additional Google account (browser account picker). Existing accounts are untouched.</summary>
@@ -501,7 +492,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 ? JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(ConfigPath), JsonOpts) ?? _config
                 : _config,
             // Normal write: the config watcher restarts the engines with the new settings.
-            SaveConfig = c => File.WriteAllText(ConfigPath, JsonSerializer.Serialize(c, WriteOpts)),
+            SaveConfig = c => SettingsFile.Save(c),
             AddAccount = AddAccountAsync,
             DisconnectAccount = DisconnectAccountByIdAsync,
             AddFolder = AddSyncFolder,
@@ -1161,13 +1152,7 @@ public sealed partial class SyncItApp : ApplicationContext
 
             cfgPair.LocalPath = selectedPath;
 
-            var writeOpts = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                WriteIndented               = true,
-                Converters                  = { new JsonStringEnumConverter() },
-            };
-            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(config, writeOpts));
+            SettingsFile.Save(config);
 
             MessageBox.Show(
                 $"Sync folder changed to:\n{selectedPath}\n\nSyncIt will restart the sync engine to apply.",
@@ -1192,7 +1177,7 @@ public sealed partial class SyncItApp : ApplicationContext
         var pair = _config.SyncPairs.FirstOrDefault(p => p.Id == pairId);
         if (pair is null) return;
 
-        using var form = new SelectFoldersForm(pair, ConfigPath, _driveService);
+        using var form = new SelectFoldersForm(pair, SettingsFile, _driveService);
         form.ShowDialog();
     }
 
@@ -1382,9 +1367,9 @@ public sealed partial class SyncItApp : ApplicationContext
             try
             {
                 config.SyncPairs.Add(pair);
-                File.WriteAllText(ConfigPath, JsonSerializer.Serialize(config, WriteOpts));
+                SettingsFile.Save(config);
 
-                using (var form = new SelectFoldersForm(pair, ConfigPath, pickerDrive))
+                using (var form = new SelectFoldersForm(pair, SettingsFile, pickerDrive))
                     form.ShowDialog();
 
                 var start = ConfirmFirstSync(pair, selectedPath, pickerDrive);
@@ -1392,7 +1377,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 config = JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(ConfigPath), JsonOpts) ?? config;
                 var saved = config.SyncPairs.FirstOrDefault(p => p.Id == pair.Id);
                 if (saved is not null) saved.Enabled = start == DialogResult.Yes;
-                File.WriteAllText(ConfigPath, JsonSerializer.Serialize(config, WriteOpts));
+                SettingsFile.Save(config);
             }
             finally { _suppressConfigReload = false; }
 
@@ -1725,11 +1710,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 }
                 if (form.Decision == ReviewAction.Keep)
                 {
-                    var before = pair.CloudOnlyPaths;
-                    pair.CloudOnlyPaths = before.Concat(selected.Select(r => r.RelativePath.Replace('\\', '/')))
-                        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                    try { await SaveConfigQuietlyAsync(ct); }
-                    catch { pair.CloudOnlyPaths = before; throw; }
+                    SettingsFile.Keep(_config, pair, selected.Select(r => r.RelativePath), ct);
                     engine.ApplyCloudExclusions(pair);
                 }
                 if (form.Decision == ReviewAction.Restore)
@@ -1838,7 +1819,7 @@ public sealed partial class SyncItApp : ApplicationContext
         var pair = cfg.SyncPairs.FirstOrDefault(p => p.Id == pairId);
         if (pair is null) return;
         pair.Paused = !pair.Paused;
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(cfg, WriteOpts));
+        SettingsFile.Save(cfg);
     }
 
     private SyncConfig LoadConfigFromDisk() => File.Exists(ConfigPath)

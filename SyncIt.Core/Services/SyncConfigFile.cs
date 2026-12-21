@@ -1,0 +1,90 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using SyncIt.Core.Models;
+
+namespace SyncIt.Core.Services;
+
+/// <summary>Serialize configuration publication, including review decisions from different pairs.</summary>
+public sealed class SyncConfigFile(string path)
+{
+    private readonly object _gate = new();
+    private string? _quietSnapshot;
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNameCaseInsensitive = true, WriteIndented = true,
+        ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private SyncConfig Read() => JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(path), Options)
+        ?? throw new InvalidDataException("Cannot read sync settings.");
+
+    public bool IsQuietSnapshot(SyncConfig config)
+    {
+        lock (_gate)
+            return _quietSnapshot is not null && _quietSnapshot == JsonSerializer.Serialize(config, Options);
+    }
+
+    public void SelectFolders(string pairId, List<string> selected)
+    {
+        lock (_gate)
+        {
+            var latest = Read();
+            var pair = latest.SyncPairs.Single(p => p.Id == pairId);
+            pair.SelectedSubfolders = selected;
+            Publish(latest, CancellationToken.None);
+            _quietSnapshot = null;
+        }
+    }
+
+    public void Keep(SyncConfig current, SyncPair pair, IEnumerable<string> paths, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            var latest = Read();
+            var saved = latest.SyncPairs.SingleOrDefault(p => p.Id == pair.Id);
+            if (saved is null || saved.AccountId != pair.AccountId || saved.SharedDriveId != pair.SharedDriveId ||
+                saved.RemoteFolderId != pair.RemoteFolderId ||
+                !string.Equals(saved.LocalPath, pair.LocalPath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The sync folder changed. Review it again.");
+
+            saved.CloudOnlyPaths = saved.CloudOnlyPaths.Concat(paths.Select(x => x.Replace('\\', '/')))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var snapshot = Publish(latest, ct);
+            pair.CloudOnlyPaths = saved.CloudOnlyPaths;
+            // Do not silence a simultaneous settings change that still needs a reload.
+            _quietSnapshot = snapshot == JsonSerializer.Serialize(current, Options) ? snapshot : null;
+        }
+    }
+
+    public void Save(SyncConfig config, bool quiet = false, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            // The settings form can have been opened before the review finished.
+            if (File.Exists(path))
+            {
+                var latest = Read();
+                foreach (var pair in config.SyncPairs)
+                {
+                    var saved = latest.SyncPairs.SingleOrDefault(p => p.Id == pair.Id);
+                    if (saved is not null) pair.CloudOnlyPaths = saved.CloudOnlyPaths;
+                }
+            }
+            var snapshot = Publish(config, ct);
+            _quietSnapshot = quiet ? snapshot : null;
+        }
+    }
+
+    private string Publish(SyncConfig config, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(config, Options);
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllText(temp, json);
+        ct.ThrowIfCancellationRequested();
+        File.Move(temp, path, overwrite: true);
+        return json;
+    }
+}

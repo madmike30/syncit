@@ -223,7 +223,7 @@ public sealed partial class SyncItApp
         RemovableDrives.Bind(pair, SyncEngine.Volumes);
         pair.Enabled = true;
         config.SyncPairs.Add(pair);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(config, WriteOpts)); // config watcher starts it
+        SettingsFile.Save(config); // config watcher starts it
         _logger.LogInformation("Encrypted backup pair {Id} added (beta).", pair.Id);
     }
 

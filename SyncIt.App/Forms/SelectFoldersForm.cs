@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using System.Text.Json;
 using SyncIt.Core.Models;
 using SyncIt.Core.Services;
 
@@ -14,7 +13,7 @@ namespace SyncIt.App.Forms;
 public sealed class SelectFoldersForm : Form
 {
     private readonly SyncPair _pair;
-    private readonly string _configPath;
+    private readonly SyncConfigFile _settingsFile;
     private readonly IGoogleDriveService _driveService;
 
     private TreeView _tree = null!;
@@ -32,10 +31,10 @@ public sealed class SelectFoldersForm : Form
     /// <summary>Stored in TreeNode.Tag to track both path and Drive ID.</summary>
     private record FolderTag(string RelativePath, string DriveId);
 
-    public SelectFoldersForm(SyncPair pair, string configPath, IGoogleDriveService driveService)
+    public SelectFoldersForm(SyncPair pair, SyncConfigFile settingsFile, IGoogleDriveService driveService)
     {
         _pair         = pair;
-        _configPath   = configPath;
+        _settingsFile = settingsFile;
         _driveService = driveService;
 
         InitializeComponent();
@@ -357,22 +356,7 @@ public sealed class SelectFoldersForm : Form
 
         try
         {
-            var json    = File.ReadAllText(_configPath);
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                WriteIndented               = true,
-                Converters                  = { new System.Text.Json.Serialization.JsonStringEnumConverter() },
-            };
-            var config = JsonSerializer.Deserialize<SyncConfig>(json, options);
-            if (config is null) return;
-
-            var pair = config.SyncPairs.FirstOrDefault(p => p.Id == _pair.Id);
-            if (pair is null) return;
-
-            pair.SelectedSubfolders = selected;
-
-            File.WriteAllText(_configPath, JsonSerializer.Serialize(config, options));
+            _settingsFile.SelectFolders(_pair.Id, selected);
         }
         catch (Exception ex)
         {

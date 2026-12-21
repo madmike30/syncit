@@ -481,6 +481,33 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task ConcurrentKeepsAndStaleSettings_PreserveBothDecisionsOnDisk()
+    {
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "test.json");
+        var settings = new SyncConfigFile(path);
+        SyncConfig Fresh() => new() { SyncPairs = [new SyncPair { Id = "a" }, new SyncPair { Id = "b" }] };
+        var current = Fresh();
+        var stale = Fresh();
+        settings.Save(current);
+        await Task.WhenAll(current.SyncPairs.Select(pair => Task.Run(() =>
+            settings.Keep(current, pair, [pair.Id + ".txt"], CancellationToken.None))));
+        settings.IsQuietSnapshot(current).Should().BeTrue();
+        settings.Save(stale);
+        settings.IsQuietSnapshot(stale).Should().BeFalse();
+        var options = new System.Text.Json.JsonSerializerOptions
+            { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
+        var disk = System.Text.Json.JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(path), options)!;
+        disk.SyncPairs[0].CloudOnlyPaths.Should().Equal("a.txt");
+        disk.SyncPairs[1].CloudOnlyPaths.Should().Equal("b.txt");
+        stale.SyncPairs[0].RemoteFolderId = "changed";
+        settings.Save(stale);
+        Assert.Throws<InvalidOperationException>(() =>
+            settings.Keep(current, current.SyncPairs[0], ["wrong.txt"], CancellationToken.None));
+        current.SyncPairs[0].CloudOnlyPaths.Should().Equal("a.txt");
+    }
+
+    [Fact]
     public async Task PartialReload_KeepDecisionReachesOriginalEnginePair()
     {
         using var temp = new TempDirectory();
