@@ -128,9 +128,11 @@ public sealed class DeletionJournal : IDisposable
         cmd.Transaction = tx;
         cmd.CommandText = """
             UPDATE deletion_records SET status=@next, grace_cycles=0
-            WHERE sync_pair_id=@pair AND id=@id AND status=@frozen;
+            WHERE sync_pair_id=@pair AND id=@id AND status=@frozen AND (@approve=0 OR side=@local);
             """;
         cmd.Parameters.AddWithValue("@pair", pairId);
+        cmd.Parameters.AddWithValue("@approve", approve ? 1 : 0);
+        cmd.Parameters.AddWithValue("@local", (int)SyncSide.Local);
         cmd.Parameters.AddWithValue("@next", (int)(approve ? DeletionStatus.Pending : DeletionStatus.Cancelled));
         cmd.Parameters.AddWithValue("@frozen", (int)DeletionStatus.Frozen);
         await using var remember = conn.CreateCommand();

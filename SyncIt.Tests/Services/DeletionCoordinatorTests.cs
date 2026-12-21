@@ -85,7 +85,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ExecuteApprovedAsync_RemoteSide_CallsTrashFile()
+    public async Task ExecuteApprovedAsync_LegacyRemoteApproval_NeverCallsTrashFile()
     {
         // Set up a record that's ready to execute (0 grace, pending)
         var record = TestHelpers.CreateDeletionRecord(
@@ -111,7 +111,8 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
 
         await _coordinator.ExecuteApprovedAsync(_pair);
 
-        _mockDrive.Verify(d => d.TrashFileAsync("drive-id-123", It.IsAny<CancellationToken>()), Times.Once);
+        _mockDrive.Verify(d => d.TrashFileAsync("drive-id-123", It.IsAny<CancellationToken>()), Times.Never);
+        (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
     }
 
     [Fact]
@@ -195,7 +196,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     public async Task RootChange_InvalidatesPreviouslyApprovedDeletion()
     {
         await _journal.BindScopeAsync(_pair);
-        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Local);
         await _journal.RecordAsync(item with { Status = DeletionStatus.Frozen });
         await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
         await _journal.BindScopeAsync(_pair);
@@ -208,9 +209,9 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     [Fact]
     public async Task StartupRescan_PreservesExplicitApprovalForSameRecord()
     {
-        await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));
-        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
-        item.TriggerReason = "MissingAtStartup";
+        await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Local));
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Local);
+        item.TriggerReason = "RemovedFromDriveView";
         await _coordinator.SubmitAsync(_pair, [item]);
         await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
         (await _coordinator.SubmitAsync(_pair, [item with { Id = Guid.NewGuid().ToString() }])).Should().BeFalse();
@@ -245,6 +246,20 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         var items = Enumerable.Range(0, 3).Select(i => TestHelpers.CreateDeletionRecord(relativePath: $"{i}.txt")).ToArray();
         (await _coordinator.SubmitAsync(_pair, items)).Should().BeTrue();
         _coordinator.FrozenCount.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task LiveFileRemovedOnPc_OnlyAllowsKeepOrRestore()
+    {
+        await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
+        item.TriggerReason = "DeletedLocally";
+        (await _coordinator.SubmitAsync(_pair, [item])).Should().BeTrue();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _coordinator.ResolveAsync(_pair.Id, [item.Id], true));
+        for (int i = 0; i < 4; i++) await _coordinator.ExecuteApprovedAsync(_pair);
+        _coordinator.FrozenCount.Should().Be(1);
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], false);
+        _mockDrive.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -346,7 +361,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task LegacyParentApproval_OnlyTrashesReviewedChild()
+    public async Task LegacyParentAndChildApprovals_NeverTrashDriveItems()
     {
         _pair.LocalPath = Path.GetTempPath();
         var folder = Guid.NewGuid().ToString();
@@ -374,7 +389,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         }
         _mockDrive.Setup(d => d.ListFilesAsync(folder, It.IsAny<CancellationToken>())).Returns(Contents());
         await _coordinator.ExecuteApprovedAsync(_pair);
-        order.Should().Equal(folder + "/child");
+        order.Should().BeEmpty();
     }
 
     [Fact]
@@ -394,7 +409,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     public async Task PersistentFailure_StopsAfterThreeAttempts()
     {
         _pair.LocalPath = Path.GetTempPath();
-        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: Guid.NewGuid().ToString(), graceCycles: 0);
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Local, relativePath: Guid.NewGuid().ToString(), graceCycles: 0);
         item.DriveFileId = "drive";
         await _journal.RecordAsync(item);
         _mockDrive.Setup(d => d.GetFileAsync("drive", It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());

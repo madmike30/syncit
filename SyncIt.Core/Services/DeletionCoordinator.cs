@@ -80,7 +80,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var validation = await _validator.ValidateAsync(pair, pendingDeletions, ct);
 
         if (validation.ShouldFreeze || FrozenCount > 0 ||
-            validation.ApprovedDeletions.Any(d => d.TriggerReason is "MissingAtStartup" or "FolderDeletedLocally" or "RemovedFromDriveView"))
+            validation.ApprovedDeletions.Any(d => d.Side == SyncSide.Remote || d.TriggerReason is "MissingAtStartup" or "RemovedFromDriveView"))
         {
             // Freeze pending deletions without an explicit decision for this pair
             var retroFrozen = await _journal.FreezeAllPendingAsync(pair.Id, ct);
@@ -139,24 +139,15 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
             var record = del;
             try
             {
-                if (!_filter.IsIncluded(del.RelativePath, pair) ||
-                    (del.Side == SyncSide.Remote && !await StillMissingAsync(del, pair, ct)))
+                // Drive deletions are manual. Never execute a legacy or stale remote approval.
+                var path = del.Side == SyncSide.Local && _filter.IsIncluded(del.RelativePath, pair)
+                    ? await TrashUnchangedLocalAsync(del, pair, ct) : null;
+                if (path is null)
                 {
                     await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Cancelled, ct: ct);
                     continue;
                 }
-                if (del.Side == SyncSide.Local)
-                {
-                    var path = await TrashUnchangedLocalAsync(del, pair, ct);
-                    if (path is null)
-                    {
-                        await _journal.UpdateStatusAsync(del.Id, DeletionStatus.Cancelled, ct: ct);
-                        continue;
-                    }
-                    record = del with { TrashPath = path };
-                }
-                else
-                    await _driveService.TrashFileAsync(del.DriveFileId!, ct);
+                record = del with { TrashPath = path };
                 await _journal.UpdateStatusAsync(record.Id, DeletionStatus.Executed, DateTime.UtcNow, record.TrashPath, ct: ct);
                 await _stateStore.MarkDeletedAsync(record.SyncPairId, record.Side, record.RelativePath);
 
@@ -209,28 +200,6 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         if (string.IsNullOrEmpty(baseline.ContentHash) || !File.Exists(path)) return null;
         return await _trashManager.MoveVerifiedAsync(pair.Id, path, del.RelativePath, baseline.ContentHash,
             () => _atomicWriter.SuppressPath(path), ct);
-    }
-
-    private async Task<bool> StillMissingAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
-    {
-        if (string.IsNullOrWhiteSpace(del.DriveFileId) || !Directory.Exists(pair.LocalPath) ||
-            !SyncModePolicy.PropagatesLocalDeletes(pair)) return false;
-        var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
-        try { File.GetAttributes(path); return false; }
-        catch (FileNotFoundException) { }
-        catch (DirectoryNotFoundException) { }
-        var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
-        if (remote is null || remote.Trashed == true || remote.Id != del.DriveFileId) return false;
-        var relative = await _driveService.GetRelativePathAsync(del.DriveFileId, pair.RemoteFolderId, ct);
-        if (relative is null || !PathKey.Comparer.Equals(
-            GoogleDocExportMap.LocalPathFor(remote.MimeType, pair, relative), del.RelativePath)) return false;
-        // Also protects approvals carried over from versions that queued folder trash.
-        if (remote.MimeType == "application/vnd.google-apps.folder" || del.TriggerReason == "FolderDeletedLocally")
-            return false;
-        // File decisions have to match the reviewed baseline.
-        var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
-        return baseline is { IsDeleted: false } && baseline.DriveFileId == del.DriveFileId &&
-            baseline.ModifiedUtc == del.ModifiedUtc && remote.ModifiedTimeDateTimeOffset?.UtcDateTime == del.ModifiedUtc;
     }
 
     public async Task ResolveAsync(string pairId, IReadOnlyCollection<string> ids, bool approve, CancellationToken ct = default)

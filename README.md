@@ -44,7 +44,7 @@ A lightweight, bidirectional Google Drive sync tool for Windows. Keep a local fo
 - **Recovers from network outages on its own** — shows "Offline - retrying", backs off, and retries immediately when the network returns or the PC wakes from sleep
 - **Clear account per folder** — colour badge, `Google Drive · account` title and Drive location on every folder card, account column in activity
 - **Pause per folder or per account**, and a **sync schedule** (active hours)
-- **Backup only mode** — PC → Drive, never changes files on the PC; optionally keep deleted files on Drive
+- **Backup only mode** — PC → Drive, never changes files on the PC; keep deleted files on Drive
 - **Notifications** for conflicts, deletions and mass-deletion protection (can be turned off)
 - **Map a folder to any My Drive folder** (e.g. `My Drive / Work`), not only the drive root
 - **Preview & check health** compares metadata for enabled pairs and flags duplicate Drive names. It does not resolve duplicates or verify matching file contents.
@@ -70,7 +70,7 @@ Google Drive for desktop is the right choice for most people. SyncIt is for peop
 | **Shared drives** | ✅ sync a shared drive with a local folder | ✅ (streamed) |
 | **Conflict rule per folder** (LastWriteWins, KeepBoth, PreferLocal, PreferRemote) | ✅ | Automatic; no per-folder choice |
 | **Exclude patterns** (`*.bak`, `node_modules/**`, …) per folder | ✅ | ❌ |
-| **Deletion safety**: review missing startup files, approve selected items, keep cloud-only paths or restore to PC. Local folder deletion keeps the Drive folder. Child files are checked separately. Live file deletes use a grace period. | ✅ | Deletes sync through (Drive trash only) |
+| **Deletion safety**: review missing startup files, approve selected items, keep cloud-only paths or restore to PC. Deleting on the PC keeps Drive files and folders. Review files to exclude or restore them. Delete cloud items manually in Drive. | ✅ | Deletes sync through (Drive trash only) |
 | Docs/Sheets/Slides **exported to .docx/.xlsx/.pptx** so they open offline in Office | ✅ | Shortcut files that open in the browser |
 | Explorer status icons | ✅ | ✅ |
 | Bandwidth limits | ✅ | ✅ |

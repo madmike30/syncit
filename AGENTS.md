@@ -39,8 +39,8 @@ The sync root is always Google Drive root (`"root"` alias). Users select which D
 
 ### Deletion safety pipeline (3 layers)
 1. **Baseline validation** — only delete files with known sync history
-2. **Threshold freeze** — freeze above the configured count limit, at least three items affecting 20% of the baseline, or missing startup files. Keep Drive folders even when removed locally. Only reviewed IDs can be approved
-3. **Grace period** — deletions wait 2 poll cycles (~60s) before executing; soft-delete to Drive Trash / local `.syncit-trash`
+2. **Threshold freeze** — freeze above the configured count limit, at least three items affecting 20% of the baseline, or missing startup files. Never trash Drive files or folders in response to local deletion. Offer exclusion or restore for individual files. Only reviewed IDs can be approved
+3. **Grace period** — deletions wait 2 poll cycles (~60s) before executing; only local files can be moved to `.syncit-trash`
 
 ### Echo detection
 After uploading, the Changes API echoes the change back. `DriveRevisionId` comparison prevents re-downloading our own uploads.
@@ -194,9 +194,9 @@ Run each test sequentially, waiting ~35s between tests for a full poll cycle. Ve
 | 2 | **Modify file** | `echo "modified" >> <syncfolder>/test-file.txt` | `Updated: test-file.txt` |
 | 3 | **Create folder** | `mkdir <syncfolder>/test-folder` | `Created Drive folder 'test-folder'` + `Folder created: test-folder` |
 | 4 | **Create nested file** | `echo "nested" > <syncfolder>/test-folder/nested.txt` | `Uploaded: test-folder/nested.txt` |
-| 5 | **Rename file** | `mv <syncfolder>/test-file.txt <syncfolder>/renamed.txt` | `Uploaded: renamed.txt` + `Trashed Drive file` (old) |
+| 5 | **Rename file** | `mv <syncfolder>/test-file.txt <syncfolder>/renamed.txt` | `Renamed on Drive: renamed.txt` (old) |
 | 6 | **Rename folder** | `mv <syncfolder>/test-folder <syncfolder>/folder-renamed` | `Folder renamed: 'test-folder' → 'folder-renamed'` |
-| 7 | **Delete file** | `rm <syncfolder>/renamed.txt` | `Deletion queued` → (wait 2 cycles) → `Executed deletion` + `Trashed Drive file` |
+| 7 | **Delete file** | `rm <syncfolder>/renamed.txt` | `Review held` → (wait 2 cycles) → `Exclude or restore, verify Drive file retained` |
 | 8 | **Delete folder** | `rm -rf <syncfolder>/folder-renamed` | Keep the Drive folder and check child files separately |
 
 ### Verification

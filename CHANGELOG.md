@@ -1,8 +1,9 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Keep files and folders on Drive when deleted locally. Hold individual files for exclusion or restore. Cloud deletion is manual in Drive.
 - Reject redirected local trash targets and unscoped legacy decisions. Preserve edited or excluded local copies when a Drive item moves.
-- Keep Drive folders on local deletion and review files separately. Bind decisions to the sync roots, lock local files through verification and rename, and save exclusions atomically.
+- Bind decisions to the sync roots, lock local files through verification and rename, and save exclusions atomically.
 - Keep prior reviews accessible offline and remember explicit approval by journal ID across startup scans.
 - Include children when moving folders out of exclusions and retry deferred comparisons before processing live changes.
 - Package the candidate installer and identical executable for one day after branch CI. Check desktop sign-in configuration without starting the app.

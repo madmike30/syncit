@@ -25,9 +25,9 @@ internal sealed class DeletionWarningForm : Form
         foreach (var height in new[] { 44, 54, 0, 40, 50 })
             layout.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
         Controls.Add(layout);
-        layout.Controls.Add(new Label { Text = $"Sync paused • {records.Count:N0} deletions on hold", UseMnemonic = false,
+        layout.Controls.Add(new Label { Text = $"Sync paused • {records.Count:N0} items on hold", UseMnemonic = false,
             Font = new Font("Segoe UI", 16, FontStyle.Bold), Dock = DockStyle.Fill });
-        layout.Controls.Add(new Label { Text = $"{account}\nReview individual files. Unselected items remain on hold. Keeping files excludes those paths from sync.",
+        layout.Controls.Add(new Label { Text = $"{account}\nKeep & exclude or restore missing files. Delete cloud files manually in Drive. Unselected items stay on hold.",
             UseMnemonic = false, AutoEllipsis = true, Dock = DockStyle.Fill });
         var tabs = new TabControl { Dock = DockStyle.Fill };
         var summary = new TabPage("Folder summary");
@@ -46,7 +46,7 @@ internal sealed class DeletionWarningForm : Form
         _files.BeginUpdate();
         foreach (var group in records.GroupBy(r => (Folder: Path.GetDirectoryName(r.RelativePath), r.Side)))
         {
-            var target = group.Key.Side == SyncSide.Remote ? "Drive trash" : "Local trash";
+            var target = group.Key.Side == SyncSide.Remote ? "Keep on Drive" : "Local trash";
             groups.Items.Add(new ListViewItem(new[] { string.IsNullOrEmpty(group.Key.Folder) ? "(root)" : group.Key.Folder,
                 group.Count().ToString("N0"), target }) { Tag = _files.Items.Count });
             foreach (var r in group)
@@ -83,7 +83,7 @@ internal sealed class DeletionWarningForm : Form
                     }
                 }
                 if (action == ReviewAction.Trash && MessageBox.Show(this,
-                    $"Move exactly {Selection.Length:N0} selected items to trash? Review the target column first.",
+                    $"Move exactly {Selection.Length:N0} selected local files to PC trash? Drive files will stay unchanged.",
                     "Confirm deletion", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                     return;
                 Decision = action;
@@ -102,9 +102,9 @@ internal sealed class DeletionWarningForm : Form
             var selected = _selected;
             select.Enabled = tabs.SelectedIndex == 1;
             keep.Enabled = select.Enabled && selected.Count > 0;
-            trash.Enabled = keep.Enabled && !recoveryOnly && selected.All(r => r.TriggerReason != "FolderDeletedLocally");
+            trash.Enabled = keep.Enabled && !recoveryOnly && selected.All(r => r.Side == SyncSide.Local);
             restore.Enabled = keep.Enabled && selected.All(r => r.Side == SyncSide.Remote && r.TriggerReason != "FolderDeletedLocally");
-            trash.Text = $"Review deletion ({selected.Count:N0})";
+            trash.Text = $"Local trash ({selected.Count(r => r.Side == SyncSide.Local):N0})";
         }
         bool bulk = false;
         _files.ItemChecked += (_, e) =>

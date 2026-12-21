@@ -1,7 +1,7 @@
 # SyncIt roadmap
 
 ## Candidate
-- **1.5.0** — scoped deletion review, persistent exclusions, restore without replacement, metadata comparison, checkpoint and retry fixes. Local folder deletions retain Drive folders and check child files separately.
+- **1.5.0** — scoped deletion review, persistent exclusions, restore without replacement, metadata comparison, checkpoint and retry fixes. PC deletions keep files and folders on Drive. Review missing files for exclusion or restore.
 
 ## Done
 - **1.4.3–1.4.5** — reliable settings hot-reload, quick exit on close, Explorer status-icon pass in the background (faster startup).

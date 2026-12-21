@@ -223,7 +223,7 @@ internal sealed class SettingsForm : Form
         var mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 420 };
         mode.Items.AddRange(new object[] { "Two-way (PC ↔ Drive)", "Backup only (PC → Drive, never changes files on this PC)" });
         Add(mode, ref y, 34);
-        var keepDeleted = new CheckBox { Text = "Backup only: keep files on Drive when I delete them on this PC", AutoSize = true };
+        var keepDeleted = new CheckBox { Text = "Backup only: keep deleted files on Drive without a review", AutoSize = true };
         Add(keepDeleted, ref y, 40);
         mode.SelectedIndexChanged += (_, _) => keepDeleted.Enabled = mode.Enabled && mode.SelectedIndex == 1;
 
