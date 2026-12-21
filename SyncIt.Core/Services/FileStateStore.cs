@@ -131,7 +131,34 @@ public sealed class FileStateStore : IFileStateStore
     public async Task UpsertRecordAsync(FileRecord record)
     {
         await using var conn = await OpenAsync();
-        await using var cmd  = conn.CreateCommand();
+        await WriteRecordAsync(conn, null, record);
+    }
+
+    public async Task SaveTransferAsync(FileRecord remote, FileRecord local)
+    {
+        if (remote.Side != SyncSide.Remote || local.Side != SyncSide.Local ||
+            remote.SyncPairId != local.SyncPairId || remote.RelativePath != local.RelativePath)
+            throw new ArgumentException("Transfer records must describe the same item.");
+        await using var conn = await OpenAsync();
+        using var tx = conn.BeginTransaction();
+        await WriteRecordAsync(conn, tx, remote);
+        await WriteRecordAsync(conn, tx, local);
+        if (remote.DriveFileId != null)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@driveId";
+            cmd.Parameters.AddWithValue("@pair", remote.SyncPairId);
+            cmd.Parameters.AddWithValue("@driveId", remote.DriveFileId);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        tx.Commit();
+    }
+
+    private static async Task WriteRecordAsync(SqliteConnection conn, SqliteTransaction? tx, FileRecord record)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             INSERT INTO file_records
                 (sync_pair_id, side, relative_path, drive_file_id, drive_revision,
@@ -149,8 +176,6 @@ public sealed class FileStateStore : IFileStateStore
                 mime_type      = excluded.mime_type,
                 recorded_utc   = excluded.recorded_utc;
             """;
-        if (record.Side == SyncSide.Remote && record.DriveFileId != null)
-            cmd.CommandText += " DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@driveId;";
         AddRecordParams(cmd, record);
         await cmd.ExecuteNonQueryAsync();
     }

@@ -2,6 +2,7 @@
 
 ## 1.5.0 - Release candidate
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
+- Commit transfer history and retry completion in a single SQLite transaction.
 - Keep occupied destinations and guarded Prefer Remote retries independent of the Drive cursor. Recover interrupted moves only by matching file identity and bytes.
 - Hold the renamed file through the Drive request and any associated upload. Preserve intervening Drive edits for comparison.
 - Verify the original Windows identity before propagating local file renames. Retry tracked Workspace refreshes and protect the old binary on a case and content update during upgrade.
@@ -28,7 +29,7 @@
 - Review missing tracked children on a single folder event. Keep cross-volume files intact and show manual-only notices. Preserve previous setup decisions for inspection without executing them.
 - Ignore atomic download rename notifications even before the destination cooldown starts.
 - Validate and hold destination directories during writes and renames. Refuse redirected paths and preserve the original file.
-- Rename identical local copies in place for Drive moves. Surface occupied destinations and retain the change checkpoint for retry.
+- Rename identical local copies in place for Drive moves. Defer occupied destinations individually and protect them against watcher uploads and rescans.
 - Keep files and folders on Drive when deleted locally. Hold individual files for exclusion or restore. Cloud deletion is manual in Drive.
 - Reject redirected local trash targets and unscoped legacy decisions. Preserve edited or excluded local copies when a Drive item moves.
 - Bind decisions to the sync roots, lock local files through verification and rename, and save exclusions atomically.

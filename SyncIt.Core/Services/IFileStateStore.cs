@@ -24,6 +24,9 @@ public interface IFileStateStore : IDisposable
     /// <summary>Upsert a file record into the baseline.</summary>
     Task UpsertRecordAsync(FileRecord record);
 
+    /// <summary>Commit both transfer baselines and clear the corresponding retry atomically.</summary>
+    Task SaveTransferAsync(FileRecord remote, FileRecord local);
+
     /// <summary>Update only the mtime of an existing record (content unchanged).</summary>
     Task UpdateMtimeAsync(string syncPairId, SyncSide side, string relativePath, DateTime newMtime);
 

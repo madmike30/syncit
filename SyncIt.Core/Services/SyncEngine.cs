@@ -667,7 +667,10 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (change.File is null || change.File.Trashed == true || change.Removed == true)
                 {
                     if (change.FileId is not null)
+                    {
+                        await _stateStore.ForgetDownloadAsync(pair.Id, change.FileId, ct);
                         await HandleRemoteDeleteAsync(change.FileId, change.File?.Trashed == true, pair, removals, ct);
+                    }
                     continue;
                 }
 
@@ -1109,6 +1112,8 @@ public sealed partial class SyncEngine : ISyncEngine
 
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, ev.RelativePath);
 
+        if (await IsBlockedMoveAsync(pair, ev.RelativePath, baseline?.DriveFileId, ct)) return;
+
         // Exported Google Docs/Sheets/Slides are copies of a Google file: never upload them back
         // (that would create a duplicate next to the real Google file). Edit them in Google instead.
         if (ExportedFiles.IsExportOf(baseline) && ev.Kind != ChangeKind.Renamed)
@@ -1120,6 +1125,7 @@ public sealed partial class SyncEngine : ISyncEngine
         if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is not null
             && await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, ev.OldRelativePath) is { DriveFileId: not null } movedBaseline)
         {
+            if (await IsBlockedMoveAsync(pair, ev.OldRelativePath, movedBaseline.DriveFileId, ct)) return;
             // The Drive round trip may outlive the watcher event. Keep the same file
             // and parent chain stable through the optional content update and re-key.
             using var renameParent = PinnedDirectory.Open(Path.GetDirectoryName(absolutePath)!);
@@ -1223,11 +1229,8 @@ public sealed partial class SyncEngine : ISyncEngine
                 var mimeType = MimeTypeFor(ev.RelativePath);
                 var updatingIdentity = VerifiedFileMove.ReadIdentity(absolutePath);
                 var updated  = await _driveService.UpdateFileAsync(baseline.DriveFileId, absolutePath, mimeType, progress, ct);
-                await _stateStore.UpsertRecordAsync(BuildRemoteRecord(pair.Id, ev.RelativePath, updated));
-
-                // Update local baseline so next change detection works correctly
                 var updatedLocalMeta = new FileInfo(absolutePath);
-                await _stateStore.UpsertRecordAsync(new FileRecord
+                await _stateStore.SaveTransferAsync(BuildRemoteRecord(pair.Id, ev.RelativePath, updated), new FileRecord
                 {
                     SyncPairId   = pair.Id,
                     Side         = SyncSide.Local,
@@ -1378,12 +1381,12 @@ public sealed partial class SyncEngine : ISyncEngine
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Remote, byId.RelativePath);
             await _stateStore.RemoveRecordAsync(pair.Id, SyncSide.Local, byId.RelativePath);
             byId.RelativePath = relativePath;
-            await _stateStore.UpsertRecordAsync(byId);
             if (oldLocal is not null)
             {
                 oldLocal.RelativePath = relativePath;
-                await _stateStore.UpsertRecordAsync(oldLocal);
+                await _stateStore.SaveTransferAsync(byId, oldLocal);
             }
+            else await _stateStore.UpsertRecordAsync(byId);
             LogActivity(ActivityType.Renamed, relativePath, details: $"Renamed from {byId.RelativePath}");
             _logger.LogInformation("Remote case-only rename: '{Old}' → '{New}'", byId.RelativePath, relativePath);
         }
@@ -1449,12 +1452,11 @@ public sealed partial class SyncEngine : ISyncEngine
                     return;
                 }
                 var info = new FileInfo(localAbsPath);
-                await _stateStore.UpsertRecordAsync(new FileRecord
+                await _stateStore.SaveTransferAsync(BuildRemoteRecord(pair.Id, relativePath, file), new FileRecord
                 {
                     SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = relativePath,
                     LocalIdentity = movedIdentity, SizeBytes = info.Length, ModifiedUtc = info.LastWriteTimeUtc, ContentHash = file.Md5Checksum
                 });
-                await _stateStore.UpsertRecordAsync(BuildRemoteRecord(pair.Id, relativePath, file));
             }
             else
             {
@@ -1569,11 +1571,23 @@ public sealed partial class SyncEngine : ISyncEngine
     // Upload / Download
     // -------------------------------------------------------------------------
 
+    // The local draft and incoming Drive item have no common history. A watcher
+    // event or rescan must not turn a name match into permission to update either.
+    private async Task<bool> IsBlockedMoveAsync(SyncPair pair, string path, string? driveId, CancellationToken ct)
+    {
+        var pending = await _stateStore.DeferredDownloadsAsync(pair.Id, ct);
+        if (pending?.Any(item => item.NewDestination &&
+            (item.DriveId == driveId || PathKey.Comparer.Equals(item.Path, path))) != true) return false;
+        await ReportCollisionAsync(pair, path, "Upload paused. Move the conflicting local file aside to finish the Drive download.");
+        return true;
+    }
+
     private async Task UploadLocalFileAsync(string absolutePath, string relativePath, SyncPair pair, CancellationToken ct,
         string? existingDriveFileId = null)
     {
         if (!IOFile.Exists(absolutePath)) return;
 
+        if (await IsBlockedMoveAsync(pair, relativePath, existingDriveFileId, ct)) return;
         var fileName   = Path.GetFileName(relativePath);
         var parentRel  = Path.GetDirectoryName(relativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
         var parentId   = parentRel.Length > 0
@@ -1588,6 +1602,7 @@ public sealed partial class SyncEngine : ISyncEngine
             var existingRemote = await _driveService.FindFileAsync(parentId, fileName, ct);
             if (existingRemote?.Id is not null)
             {
+                if (await IsBlockedMoveAsync(pair, relativePath, existingRemote.Id, ct)) return;
                 var localHash = await HashHelper.ComputeMd5Async(absolutePath, ct);
                 var info = new FileInfo(absolutePath);
                 var localRecord = new FileRecord
@@ -1625,19 +1640,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 : await _driveService.UploadFileAsync(absolutePath, fileName, parentId, mimeType, progress, ct);
             var localMeta  = new FileInfo(absolutePath);
 
-            await _stateStore.UpsertRecordAsync(new FileRecord
-            {
-                SyncPairId   = pair.Id,
-                Side         = SyncSide.Remote,
-                RelativePath = relativePath,
-                DriveFileId  = uploaded.Id,
-                DriveRevisionId = uploaded.HeadRevisionId,
-                SizeBytes    = uploaded.Size ?? 0,
-                ModifiedUtc  = uploaded.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.UtcNow,
-                ContentHash  = uploaded.Md5Checksum,
-                MimeType     = uploaded.MimeType,
-            });
-            await _stateStore.UpsertRecordAsync(new FileRecord
+            await _stateStore.SaveTransferAsync(BuildRemoteRecord(pair.Id, relativePath, uploaded), new FileRecord
             {
                 SyncPairId   = pair.Id,
                 Side         = SyncSide.Local,
@@ -1899,19 +1902,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             // Update baseline records
             var localInfo = new FileInfo(outputPath);
-            await _stateStore.UpsertRecordAsync(new FileRecord
-            {
-                SyncPairId    = pair.Id,
-                Side          = SyncSide.Remote,
-                RelativePath  = relativePath,
-                DriveFileId   = file.Id,
-                DriveRevisionId = file.HeadRevisionId,
-                SizeBytes     = file.Size ?? 0,
-                ModifiedUtc   = file.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.UtcNow,
-                ContentHash   = file.Md5Checksum,
-                MimeType      = file.MimeType,
-            });
-            await _stateStore.UpsertRecordAsync(new FileRecord
+            await _stateStore.SaveTransferAsync(BuildRemoteRecord(pair.Id, relativePath, file), new FileRecord
             {
                 SyncPairId   = pair.Id,
                 Side         = SyncSide.Local,
@@ -1998,6 +1989,7 @@ public sealed partial class SyncEngine : ISyncEngine
         SyncPair pair,
         CancellationToken ct)
     {
+        if (await IsBlockedMoveAsync(pair, relativePath, remoteFile.Id, ct)) return;
         // A restart or full rescan must not give an unrelated local file to a Workspace
         // document. Only a successful export establishes ownership. Preserve existing history.
         if (GoogleDocExportMap.TryGetExport(remoteFile.MimeType, pair, out _, out _))
@@ -2161,8 +2153,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             case ConflictOutcome.NoConflict:
                 // Update both baselines so future change detection works correctly
-                await _stateStore.UpsertRecordAsync(BuildRemoteRecord(pair.Id, relativePath, remoteFile));
-                await _stateStore.UpsertRecordAsync(localRecord);
+                await _stateStore.SaveTransferAsync(BuildRemoteRecord(pair.Id, relativePath, remoteFile), localRecord);
                 break;
         }
 

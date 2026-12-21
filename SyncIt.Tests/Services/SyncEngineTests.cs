@@ -237,7 +237,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
             .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.WriteByte(42)).Returns(Task.CompletedTask);
         await _engine.RestoreMissingAsync(item, CancellationToken.None);
         File.ReadAllBytes(Path.Combine(root.Path, "Notes.docx")).Should().Equal((byte)42);
-        _mockStateStore.Verify(s => s.UpsertRecordAsync(It.Is<FileRecord>(r =>
+        _mockStateStore.Verify(s => s.SaveTransferAsync(It.IsAny<FileRecord>(), It.Is<FileRecord>(r =>
             r.Side == SyncSide.Local && r.DriveFileId == "doc" && r.ContentHash != null)), Times.Once);
         var second = item with { Id = "second", DriveFileId = "gone" };
         await Assert.ThrowsAsync<InvalidOperationException>(() => _engine.RestoreMissingAsync(second, CancellationToken.None));

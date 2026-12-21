@@ -433,6 +433,31 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task FailedLocalWrite_RollsBackRevisionAndKeepsRetry()
+    {
+        using var root = new TempDirectory();
+        using var store = new FileStateStore(Path.Combine(root.Path, "test.db"), NullLogger<FileStateStore>.Instance);
+        await store.InitializeAsync();
+        var remote = new FileRecord { SyncPairId = "pair", Side = SyncSide.Remote, RelativePath = "x", DriveFileId = "id", DriveRevisionId = "one" };
+        var local = new FileRecord { SyncPairId = "pair", Side = SyncSide.Local, RelativePath = "x" };
+        await store.SaveTransferAsync(remote, local);
+        await store.DeferDownloadAsync("pair", new("id", "x"), default);
+        remote.DriveRevisionId = "two";
+        await using var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(root.Path, "test.db")}");
+        await db.OpenAsync();
+        using var command = db.CreateCommand();
+        command.CommandText = $"CREATE TRIGGER reject_local BEFORE INSERT ON file_records WHEN NEW.side={(int)SyncSide.Local} BEGIN SELECT RAISE(ABORT, 'local failure'); END";
+        await command.ExecuteNonQueryAsync();
+        await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => store.SaveTransferAsync(remote, local));
+        (await store.GetRecordAsync("pair", SyncSide.Remote, "x"))!.DriveRevisionId.Should().Be("one");
+        (await store.DeferredDownloadsAsync("pair", default)).Should().ContainSingle();
+        command.CommandText = "DROP TRIGGER reject_local";
+        await command.ExecuteNonQueryAsync();
+        await store.SaveTransferAsync(remote, local);
+        (await store.DeferredDownloadsAsync("pair", default)).Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task DeferredCopy_SurvivesStoreRestartButNotPairReset()
     {
         using var root = new TempDirectory();
@@ -533,7 +558,14 @@ public sealed class V14FeatureTests
         {
             await Move();
             (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
-            File.ReadAllText(target).Should().Be("mine");
+            File.WriteAllText(target, "new draft");
+            File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddMinutes(-1));
+            await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Modified,
+                RelativePath = "new.txt" }, h.Pair, CancellationToken.None);
+            await Invoke(h.Engine, "HandleBothExistAsync", "new.txt", target, file, h.Pair, CancellationToken.None);
+            await Invoke(h.Engine, "UploadLocalFileAsync", source, "old.txt", h.Pair, CancellationToken.None, "id");
+            (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.NewDestination);
+            File.ReadAllText(target).Should().Be("new draft");
             File.ReadAllText(source).Should().Be("original");
         }
         else
