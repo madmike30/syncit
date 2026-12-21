@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Include children when moving folders out of exclusions and retry deferred comparisons before processing live changes.
 - Package the candidate installer and identical executable for one day after branch CI. Check desktop sign-in configuration without starting the app.
 - Preserve excluded Drive sources on local rename and journal a page of Drive removals together.
 - Verify content before local trash even if timestamps changed. Keep edited files.

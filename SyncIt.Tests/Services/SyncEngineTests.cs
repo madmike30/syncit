@@ -87,7 +87,27 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task HeldStartup_WaitsThenComparesNewFilesBeforeLiveEvents()
+    public async Task FolderMovedFromExclusion_QueuesNestedFilesAndEmptyFolders()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        Directory.CreateDirectory(Path.Combine(root.Path, "new", "empty"));
+        File.WriteAllText(Path.Combine(root.Path, "new", "child.txt"), "test");
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns((string path, SyncPair _) => path != "old");
+        var handler = typeof(SyncEngine).GetMethod("HandleLocalChangeAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var change = new ChangeEvent { SyncPairId = _pair.Id, Kind = ChangeKind.Renamed,
+            OldRelativePath = "old", RelativePath = "new" };
+        await (Task)handler.Invoke(_engine, [change, _pair, CancellationToken.None])!;
+        foreach (var path in new[] { "new/child.txt", "new/empty" })
+            _mockChangeQueue.Verify(q => q.Enqueue(It.Is<ChangeEvent>(e =>
+                e.Kind == ChangeKind.Created && e.RelativePath == path)), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HeldStartup_WaitsThenComparesNewFilesBeforeLiveEvents(bool interruptScan)
     {
         using var root = new TempDirectory();
         _pair.LocalPath = root.Path;
@@ -96,6 +116,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
         await File.WriteAllTextAsync(path, "existing");
         var remote = new Google.Apis.Drive.v3.Data.File { Id = "same", Name = "same.txt", MimeType = "text/plain",
             Md5Checksum = await HashHelper.ComputeMd5Async(path), Size = 8, ModifiedTimeDateTimeOffset = DateTime.UtcNow };
+        var attempts = 0;
         var compared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
         _mockDrive.Setup(d => d.GetFileAsync(_pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(remote);
@@ -104,7 +125,9 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Local, It.IsAny<CancellationToken>())).Returns(StreamRecords());
         _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(1);
         _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
-            .Returns(ListFilesWithPaths((remote, "same.txt"),
+            .Returns(() => interruptScan && ++attempts == 1
+                ? throw new IOException("transient scan failure")
+                : ListFilesWithPaths((remote, "same.txt"),
                 (new Google.Apis.Drive.v3.Data.File { Id = "late", Name = "late.txt", MimeType = "text/plain" }, "late.txt")));
         _mockStateStore.Setup(s => s.UpsertRecordAsync(It.Is<FileRecord>(r => r.DriveFileId == "same")))
             .Callback(() => compared.TrySetResult()).Returns(Task.CompletedTask);
@@ -119,7 +142,7 @@ public sealed class SyncEngineTests : IAsyncLifetime
             await Task.Delay(20, ct.Token);
         File.ReadAllText(Path.Combine(root.Path, "late.txt")).Should().Be("mine");
         _mockDrive.Invocations.Should().NotContain(i => i.Method.Name == "DownloadFileAsync");
-        _mockDrive.Verify(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()), Times.Once);
+        _mockDrive.Verify(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()), Times.Exactly(interruptScan ? 2 : 1));
         await ct.CancelAsync();
     }
 

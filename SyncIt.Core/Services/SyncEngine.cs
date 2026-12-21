@@ -295,9 +295,25 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private async Task WaitForReviewAndCompareAsync(Func<CancellationToken, Task> compare, CancellationToken ct)
     {
-        while (IsHeld()) await Task.Delay(250, ct);
-        ct.ThrowIfCancellationRequested();
-        await compare(ct);
+        var retrySeconds = 1;
+        while (true)
+        {
+            while (IsHeld()) await Task.Delay(250, ct);
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await compare(ct);
+                SetState(SyncState.Idle);
+                return;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Deferred comparison failed. Retrying in {Seconds}s", retrySeconds);
+                SetState(SyncState.Error, $"Comparison failed. Retrying in {retrySeconds}s.");
+                await Task.Delay(TimeSpan.FromSeconds(retrySeconds), ct);
+                retrySeconds = Math.Min(60, retrySeconds * 2);
+            }
+        }
     }
 
     public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
@@ -1007,12 +1023,6 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private async Task HandleLocalChangeAsync(ChangeEvent ev, SyncPair pair, CancellationToken ct)
     {
-        if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is { } old &&
-            !_globFilter.IsIncluded(old, pair))
-        {
-            // Moving out of an exclusion must not move the cloud-only source.
-            ev = ev with { Kind = ChangeKind.Created, OldRelativePath = null };
-        }
         var absolutePath = PathHelper.ToAbsolute(pair.LocalPath, ev.RelativePath);
 
         // Directory events: create the folder on Drive, log, and return
@@ -1038,10 +1048,12 @@ public sealed partial class SyncEngine : ISyncEngine
                 _logger.LogInformation("Folder renamed: '{Old}' → '{New}'", ev.OldRelativePath, ev.RelativePath);
 
                 // FSW does not fire events for files inside a renamed folder on Windows.
-                // Enqueue each file at the new path as Created so it gets uploaded under
+                // Include empty subfolders and files even when the source was excluded.
+                // Enqueue each item at the new path as Created so it gets uploaded under
                 // the new Drive folder. Old-path baselines will be detected as missing
                 // locally on the next reconciliation and cleaned up via the deletion pipeline.
-                foreach (var absFile in Directory.EnumerateFiles(absolutePath, "*", SearchOption.AllDirectories))
+                foreach (var absFile in Directory.EnumerateFileSystemEntries(absolutePath, "*", new EnumerationOptions
+                    { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
                 {
                     var rel = TryMakeRelative(pair.LocalPath, absFile);
                     if (rel is not null && _globFilter.IsIncluded(rel, pair))
@@ -1055,6 +1067,13 @@ public sealed partial class SyncEngine : ISyncEngine
                 }
             }
             return;
+        }
+
+        if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is { } old &&
+            !_globFilter.IsIncluded(old, pair))
+        {
+            // Moving out of an exclusion must not move the cloud-only source.
+            ev = ev with { Kind = ChangeKind.Created, OldRelativePath = null };
         }
 
         // If file was deleted while we were waiting, treat as a delete
