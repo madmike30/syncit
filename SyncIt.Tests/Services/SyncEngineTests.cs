@@ -104,15 +104,21 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockStateStore.Setup(s => s.StreamRecordsAsync(_pair.Id, SyncSide.Local, It.IsAny<CancellationToken>())).Returns(StreamRecords());
         _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(1);
         _mockDrive.Setup(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
-            .Returns(ListFilesWithPaths((remote, "same.txt")));
+            .Returns(ListFilesWithPaths((remote, "same.txt"),
+                (new Google.Apis.Drive.v3.Data.File { Id = "late", Name = "late.txt", MimeType = "text/plain" }, "late.txt")));
         _mockStateStore.Setup(s => s.UpsertRecordAsync(It.Is<FileRecord>(r => r.DriveFileId == "same")))
             .Callback(() => compared.TrySetResult()).Returns(Task.CompletedTask);
         using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await _engine.StartAsync(_pair, ct.Token);
         compared.Task.IsCompleted.Should().BeFalse();
         _mockChangeQueue.Verify(q => q.Enqueue(It.IsAny<ChangeEvent>()), Times.Never);
+        await File.WriteAllTextAsync(Path.Combine(root.Path, "late.txt"), "mine");
         _mockDeletionCoordinator.SetupGet(d => d.FrozenCount).Returns(0);
         await compared.Task.WaitAsync(ct.Token);
+        while (!_mockChangeQueue.Invocations.Any(i => i.Method.Name == "ReadAllAsync"))
+            await Task.Delay(20, ct.Token);
+        File.ReadAllText(Path.Combine(root.Path, "late.txt")).Should().Be("mine");
+        _mockDrive.Invocations.Should().NotContain(i => i.Method.Name == "DownloadFileAsync");
         _mockDrive.Verify(d => d.ListFilesWithPathsAsync(_pair.RemoteFolderId, "", It.IsAny<CancellationToken>()), Times.Once);
         await ct.CancelAsync();
     }
@@ -181,6 +187,33 @@ public sealed class SyncEngineTests : IAsyncLifetime
             It.Is<IReadOnlyCollection<string>>(ids => ids.Count == 1 && ids.Contains(item.Id)),
             false, It.IsAny<CancellationToken>()), Times.Once);
         _mockDeletionCoordinator.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CreateOnlyRace_LeavesUserFileVisibleToWatcher(bool streaming)
+    {
+        using var root = new TempDirectory();
+        var path = Path.Combine(root.Path, "race.txt");
+        var writer = new AtomicFileWriter(NullLogger<AtomicFileWriter>.Instance);
+        if (streaming)
+        {
+            await Assert.ThrowsAsync<IOException>(() => writer.WriteFromCallbackAsync(async output =>
+            {
+                await File.WriteAllTextAsync(path, "mine");
+                writer.IsInProgress(path).Should().BeFalse();
+                output.WriteByte(42);
+            }, path, null, null, overwrite: false));
+        }
+        else
+        {
+            await File.WriteAllTextAsync(path, "mine");
+            using var input = new MemoryStream(new byte[] { 42 });
+            await Assert.ThrowsAsync<IOException>(() => writer.WriteAsync(input, path, null, null, overwrite: false));
+        }
+        writer.IsInProgress(path).Should().BeFalse();
+        File.ReadAllText(path).Should().Be("mine");
     }
 
     [Fact]

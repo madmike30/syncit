@@ -271,6 +271,38 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ParentQueuedFirst_IsRecheckedAfterChild()
+    {
+        _pair.LocalPath = Path.GetTempPath();
+        var folder = Guid.NewGuid().ToString();
+        var order = new List<string>();
+        foreach (var name in new[] { folder, folder + "/child" })
+        {
+            var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: name, graceCycles: 0);
+            item.DriveFileId = name;
+            item.TriggerReason = "MissingAtStartup";
+            var baseline = TestHelpers.CreateFileRecord(relativePath: name, side: item.Side, modifiedUtc: item.ModifiedUtc);
+            baseline.DriveFileId = name;
+            await _stateStore.UpsertRecordAsync(baseline);
+            await _journal.RecordAsync(item);
+            _mockDrive.Setup(d => d.GetFileAsync(name, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new Google.Apis.Drive.v3.Data.File { Id = name, ModifiedTimeDateTimeOffset = item.ModifiedUtc,
+                    MimeType = name == folder ? "application/vnd.google-apps.folder" : "text/plain" });
+            _mockDrive.Setup(d => d.GetRelativePathAsync(name, _pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(name);
+            _mockDrive.Setup(d => d.TrashFileAsync(name, It.IsAny<CancellationToken>()))
+                .Callback(() => order.Add(name)).Returns(Task.CompletedTask);
+        }
+        async IAsyncEnumerable<Google.Apis.Drive.v3.Data.File> Contents()
+        {
+            await Task.Yield();
+            if (order.Count == 0) yield return new Google.Apis.Drive.v3.Data.File { Id = folder + "/child" };
+        }
+        _mockDrive.Setup(d => d.ListFilesAsync(folder, It.IsAny<CancellationToken>())).Returns(Contents());
+        await _coordinator.ExecuteApprovedAsync(_pair);
+        order.Should().Equal(folder + "/child", folder);
+    }
+
+    [Fact]
     public async Task ReappearedLocalFile_PreventsDriveTrash()
     {
         var path = Path.GetTempFileName();

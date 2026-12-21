@@ -771,7 +771,7 @@ public sealed partial class SyncEngine : ISyncEngine
         // Download remote-only files (parallel, bounded concurrency)
         var toDownload = remoteFiles.Where(r => !localFiles.Contains(r.Key)).ToList();
         await Parallel.ForEachAsync(toDownload, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => await DownloadRemoteFileAsync(item.Value, item.Key, pair, token));
+            async (item, token) => await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token));
 
         // Batch-set all synced files and folders to Synced overlay state (background: thousands of files
         // must not delay "engine started")
@@ -979,7 +979,7 @@ public sealed partial class SyncEngine : ISyncEngine
             _logger.LogInformation("Reconciliation: {Download} remote-only files to download.", toDownloadNew.Count);
             await Parallel.ForEachAsync(toDownloadNew,
                 new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-                async (item, token) => await DownloadRemoteFileAsync(item.Value, item.Key, pair, token));
+                async (item, token) => await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token));
         }
     }
 
@@ -1523,6 +1523,21 @@ public sealed partial class SyncEngine : ISyncEngine
             throw;
         }
         finally { _transferSlim.Release(); }
+    }
+
+    private async Task DownloadNewRemoteItemAsync(DriveFile file, string relativePath, SyncPair pair, CancellationToken ct)
+    {
+        // The local scan may predate a long user review. Never replace a file created since then.
+        var path = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
+        if (Path.Exists(path) || !_globFilter.IsIncluded(relativePath, pair)) return;
+        try
+        {
+            await DownloadRemoteFileAsync(file, relativePath, pair, ct, restore: true);
+        }
+        catch (IOException) when (IOFile.Exists(path))
+        {
+            _logger.LogInformation("Local item appeared during download. Leaving it for the watcher.");
+        }
     }
 
     private async Task DownloadRemoteFileAsync(

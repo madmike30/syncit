@@ -48,10 +48,10 @@ public sealed class AtomicFileWriter
         {
             PathHelper.EnsureDirectory(Path.GetDirectoryName(targetPath)!);
 
-            // Mark both paths as in-progress (with a far-future expiry during the write)
+            // During a create-only download the destination still belongs to the user.
             var farFuture = DateTimeOffset.UtcNow.AddMinutes(10);
             _recentWrites[tempPath] = farFuture;
-            _recentWrites[targetPath] = farFuture;
+            if (overwrite) _recentWrites[targetPath] = farFuture;
 
             // Write to temp file
             await using (var fileStream = new FileStream(
@@ -127,7 +127,7 @@ public sealed class AtomicFileWriter
 
             var farFuture = DateTimeOffset.UtcNow.AddMinutes(10);
             _recentWrites[tempPath] = farFuture;
-            _recentWrites[targetPath] = farFuture;
+            if (overwrite) _recentWrites[targetPath] = farFuture;
 
             // Create temp file and let the callback write directly into it
             await using (var fileStream = new FileStream(

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Preserve new local files during remote-only downloads. Keep watcher events visible on failed restores and process approved children before their parent.
 - Allow parent folders created by an earlier child restore. Clear each verified restore from the review queue even if a later file fails.
 - Verify backup-only protection for both confirmed Drive trash and lost access.
 - Hold ambiguous Drive removals for explicit review and normalize Google document exports during recovery.

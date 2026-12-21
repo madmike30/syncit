@@ -134,7 +134,8 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         await foreach (var del in _journal.GetReadyToExecuteAsync(pair.Id, ct))
             ready.Add(del);
 
-        foreach (var del in ready)
+        // An approved child must be processed before rechecking whether its parent is empty.
+        foreach (var del in ready.OrderByDescending(r => r.RelativePath.Count(c => c is '/' or '\\')))
         {
             var record = del; // local var so ExecuteSingleDeletionAsync can update TrashPath
             try
