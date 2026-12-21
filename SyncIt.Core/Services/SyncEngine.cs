@@ -195,6 +195,8 @@ public sealed partial class SyncEngine : ISyncEngine
             pair.Id, pair.LocalPath, pair.RemoteFolderName);
 
         _starting = true;
+        // Resume an interrupted Keep after the settings commit, before any scan.
+        if (pair.CloudOnlyDriveIds.Length > 0) await RetireCloudOnlyAsync(ct);
         // Step 1: Startup safety validation
         SetState(SyncState.Syncing, "Validating...");
         var check = await _safetyValidator.CheckLocalFolderAsync(pair, ct);
@@ -352,26 +354,14 @@ public sealed partial class SyncEngine : ISyncEngine
         }
     }
 
-    // Keep follows the reviewed ID. Only exclude a displayed path when it
-    // still denotes that item. An old name may belong to someone else now.
-    public async Task<List<string>> KeepPathsAsync(IEnumerable<DeletionRecord> items, CancellationToken ct)
-    {
-        var paths = new List<string>();
-        foreach (var item in items)
-        {
-            if (item.SyncPairId != _pair.Id || item.ManualOnly)
-                throw new InvalidOperationException("This decision belongs to a different scope.");
-            if (item.Side == SyncSide.Remote && item.DriveFileId != null)
-            {
-                var file = await _driveService.GetFileAsync(item.DriveFileId, ct);
-                if (file is null || file.Trashed == true || file.Id != item.DriveFileId ||
-                    await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) is not { } path ||
-                    !PathKey.Comparer.Equals(GetRemoteSyncRelativePath(file, path), item.RelativePath)) continue;
-            }
-            paths.Add(item.RelativePath);
-        }
-        return paths;
-    }
+    // Keep a missing Drive file by ID only. Local-only decisions and older
+    // entries without an ID still need a literal path exclusion.
+    public static IEnumerable<string> KeepPaths(IEnumerable<DeletionRecord> items) =>
+        items.Where(item => item.Side != SyncSide.Remote || string.IsNullOrEmpty(item.DriveFileId))
+            .Select(item => item.RelativePath);
+
+    public Task RetireCloudOnlyAsync(CancellationToken ct) =>
+        _stateStore.RetireCloudOnlyAsync(_pair.Id, _pair.CloudOnlyDriveIds, ct);
 
     private async Task ValidateReviewNameAsync(DeletionRecord item, DriveFile file, string remotePath, CancellationToken ct)
     {

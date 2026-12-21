@@ -118,7 +118,7 @@ When the same file is changed on both sides between syncs, SyncIt resolves the c
 
 Removing a local file or folder keeps the Drive copy. Open the dashboard and select individual missing files for review.
 
-- **Keep & exclude** leaves the file in Drive and excludes the path from sync.
+- **Keep & exclude** leaves the file in Drive and excludes its Drive ID, even after a rename. A different file can reuse the old name. If a file or its parent moved while the review was open, review the new location before restoring.
 - **Restore** downloads the current Drive copy to the missing local path.
 
 To delete cloud items, use Drive directly. After a confirmed Drive trash event, SyncIt can move the verified, unchanged local copy to local trash on the same volume. Protected recovery copies are not automatically pruned.

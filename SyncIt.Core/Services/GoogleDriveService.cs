@@ -547,16 +547,11 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
 
         // Fetch file metadata (needed for name + parent)
         var file = await GetFileAsync(fileId, ct);
-        if (file is null) return null;
+        if (file is null || file.Id != fileId || file.Trashed == true) return null;
         var safeFileName = PathHelper.SanitizeRemoteSegment(file.Name ?? fileId);
 
-        // Try cache-only resolution first (avoids parent API calls)
-        var cachedPath = _folderCache.TryGetRelativePath(
-            fileId, safeFileName, rootFolderId, file.Parents?.FirstOrDefault());
-        if (cachedPath is not null)
-            return cachedPath;
-
-        // Cache miss — walk up the tree via API (and populate cache along the way)
+        // A frozen review stops Changes polling. An unchanged parent ID can
+        // have a different name or ancestor, so resolve the entire live chain.
         var segments = new Stack<string>();
         segments.Push(safeFileName);
 
@@ -567,14 +562,8 @@ public sealed class GoogleDriveService : IGoogleDriveService, IDisposable
         for (int depth = 0; depth < 50 && !reachedRoot && parentId is not null; depth++)
         {
             var parent = await GetFileAsync(parentId, ct);
-            if (parent is null) return null;
-
+            if (parent is null || parent.Id != parentId || parent.Trashed == true) return null;
             _folderCache.Set(parentId, PathHelper.SanitizeRemoteSegment(parent.Name ?? parentId), parent.Parents?.FirstOrDefault());
-
-            // After caching this parent, try full cache resolution from the original file
-            var cached = _folderCache.TryGetRelativePath(fileId, safeFileName, rootFolderId, file.Parents?.FirstOrDefault());
-            if (cached is not null) return cached;
-
             segments.Push(PathHelper.SanitizeRemoteSegment(parent.Name ?? parentId));
             parentId = parent.Parents?.FirstOrDefault();
             reachedRoot = (parentId == rootFolderId);

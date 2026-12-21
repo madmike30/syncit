@@ -1701,9 +1701,10 @@ public sealed partial class SyncItApp : ApplicationContext
                 }
                 if (form.Decision == ReviewAction.Keep)
                 {
-                    var paths = await engine.KeepPathsAsync(selected, ct);
-                    SettingsFile.Keep(_config, pair, paths, ct, selected.Select(r => r.DriveFileId));
+                    SettingsFile.Keep(_config, pair, SyncEngine.KeepPaths(selected), ct,
+                        selected.Where(r => r.Side == SyncSide.Remote).Select(r => r.DriveFileId));
                     engine.ApplyCloudExclusions(pair);
+                    await engine.RetireCloudOnlyAsync(ct);
                 }
                 if (form.Decision == ReviewAction.Restore)
                 {

@@ -347,11 +347,18 @@ public sealed class V14FeatureTests
         h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(file.Name);
         if (keep)
         {
-            var paths = await h.Engine.KeepPathsAsync([review], default);
+            var paths = SyncEngine.KeepPaths([review]);
             paths.Should().BeEmpty("the old name could be reused by a different file");
             h.Engine.ApplyCloudExclusions(new SyncPair { Id = h.Pair.Id, CloudOnlyPaths = paths.ToArray(), CloudOnlyDriveIds = ["id"] });
+            await h.Engine.RetireCloudOnlyAsync(default);
+            foreach (var side in new[] { SyncSide.Remote, SyncSide.Local })
+                (await h.Store.GetRecordAsync(h.Pair.Id, side, "before.txt")).Should().BeNull();
             await Invoke(h.Engine, "HandleRemoteChangeAsync", file, file.Name, h.Pair, CancellationToken.None);
             Directory.EnumerateFiles(root.Path).Should().BeEmpty();
+            var replacement = new DriveFile { Id = "other", Name = "before.txt", MimeType = "text/plain", Size = 0 };
+            await Invoke(h.Engine, "HandleRemoteChangeAsync", replacement, replacement.Name, h.Pair, CancellationToken.None);
+            File.Exists(Path.Combine(root.Path, replacement.Name)).Should().BeTrue();
+            (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, replacement.Name))!.DriveFileId.Should().Be("other");
             await h.Engine.DisposeAsync();
             return;
         }
@@ -370,7 +377,11 @@ public sealed class V14FeatureTests
     {
         using var root = new TempDirectory();
         var h = await Engine(root.Path);
-        h.Engine.ApplyCloudExclusions(new SyncPair { Id = h.Pair.Id, CloudOnlyPaths = ["before.txt"], CloudOnlyDriveIds = ["id"] });
+        var held = new DeletionRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "before.txt", DriveFileId = "id" };
+        h.Engine.ApplyCloudExclusions(new SyncPair { Id = h.Pair.Id,
+            CloudOnlyPaths = SyncEngine.KeepPaths([held]).ToArray(), CloudOnlyDriveIds = ["id"] });
+        new GlobFilter().IsIncluded("before.txt", h.Pair).Should().BeTrue();
         foreach (var name in new[] { "after.txt", "again.txt" })
         {
             var file = new DriveFile { Id = "id", Name = name, MimeType = "text/plain" };

@@ -33,6 +33,7 @@ public interface IFileStateStore : IDisposable
     Task DiscardPublicationAsync(string pairId, string path, string identity);
     /// <summary>Commit both transfer baselines and clear the corresponding retry atomically.</summary>
     Task SaveTransferAsync(FileRecord remote, FileRecord local);
+    Task RetireCloudOnlyAsync(string pairId, IReadOnlyCollection<string> ids, CancellationToken ct);
     Task<bool> RelocateMissingAsync(string pairId, string oldPath, string path, string driveId, CancellationToken ct);
     Task RecoverTransferAsync(FileRecord remote, FileRecord local);
 

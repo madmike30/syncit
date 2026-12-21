@@ -195,6 +195,32 @@ public sealed class FileStateStore : IFileStateStore
         await cmd.ExecuteNonQueryAsync();
     }
 
+    // Only after the reviewed IDs are durable. Retire both baselines together
+    // so a later file at the old name is evaluated independently.
+    public async Task RetireCloudOnlyAsync(string pairId, IReadOnlyCollection<string> ids, CancellationToken ct)
+    {
+        if (ids.Count == 0) return;
+        await using var conn = await OpenAsync();
+        using var tx = conn.BeginTransaction();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            DELETE FROM file_records WHERE sync_pair_id=@pair AND relative_path IN
+                (SELECT relative_path FROM file_records WHERE sync_pair_id=@pair
+                 AND side=@remote AND drive_file_id=@id);
+            DELETE FROM deferred_downloads WHERE pair=@pair AND drive_id=@id;
+            """;
+        cmd.Parameters.AddWithValue("@pair", pairId);
+        cmd.Parameters.AddWithValue("@remote", (int)SyncSide.Remote);
+        var id = cmd.Parameters.Add("@id", SqliteType.Text);
+        foreach (var value in ids)
+        {
+            id.Value = value;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        tx.Commit();
+    }
+
     // Follow a renamed Drive ID for review only. No Windows file has been
     // moved, so the old identity cannot authorize replacing the new path.
     public async Task<bool> RelocateMissingAsync(string pairId, string oldPath, string path, string driveId, CancellationToken ct)
