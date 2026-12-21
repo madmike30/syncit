@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Carry missing-file review across a concurrent Drive rename, including during a download. Restore and Keep use the current Drive path.
 - Retain retries for content-only matches and journal verified Drive removals before advancing an expired cursor.
 - Hold a reused Drive name for review when its ID no longer matches. Remember synced empty folders separately from new local folders.
 - Do not recreate retained files or their parent folders on Drive after a cloud move and a lost change cursor.

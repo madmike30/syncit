@@ -1534,14 +1534,29 @@ public sealed partial class SyncEngine : ISyncEngine
         if (file.Id is null || file.MimeType == "application/vnd.google-apps.folder" ||
             Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, path))) return false;
         var tracked = await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id);
-        if (tracked is not { IsDeleted: false } || !PathKey.Comparer.Equals(tracked.RelativePath, path) ||
+        if (tracked is not { IsDeleted: false } || !_globFilter.IsIncluded(tracked.RelativePath, pair) ||
+            Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, tracked.RelativePath)) ||
             await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, tracked.RelativePath) is not { IsDeleted: false })
             return false;
+
+        var reviewPath = tracked.RelativePath;
+        if (!PathKey.Comparer.Equals(reviewPath, path))
+        {
+            // The watcher may still be debouncing deletion of the old name.
+            // Bind the decision to the current Drive name for Restore and Keep.
+            if (!await _stateStore.RelocateMissingAsync(pair.Id, reviewPath, path, file.Id, ct))
+            {
+                await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, path, NewDestination: true), ct);
+                await ReportCollisionAsync(pair, path, "The new Drive name has separate history. Review both names before restoring.");
+                return true;
+            }
+            reviewPath = path;
+        }
 
         // A poll or rescan can race ahead of the debounced watcher. Use the same
         // review path, and leave the newest Drive version for an explicit Restore.
         await HandleLocalDeleteAsync(new ChangeEvent { SyncPairId = pair.Id, Kind = ChangeKind.Deleted,
-            Side = SyncSide.Local, RelativePath = tracked.RelativePath }, pair, ct);
+            Side = SyncSide.Local, RelativePath = reviewPath }, pair, ct);
         return true;
     }
 
@@ -2231,6 +2246,8 @@ public sealed partial class SyncEngine : ISyncEngine
             {
                 if (!explicitRestore && TransferBlocked()) throw new ReviewPendingException();
                 if (conflictCopy) return;
+                if (restore && !explicitRestore && await HoldMissingTrackedAsync(file, relativePath, pair, ct))
+                    throw new ReviewPendingException();
                 var info = new FileInfo(temporary);
                 var staged = new FileRecord
                 {

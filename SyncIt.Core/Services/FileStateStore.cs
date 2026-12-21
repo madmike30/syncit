@@ -195,6 +195,30 @@ public sealed class FileStateStore : IFileStateStore
         await cmd.ExecuteNonQueryAsync();
     }
 
+    // Follow a renamed Drive ID for review only. No Windows file has been
+    // moved, so the old identity cannot authorize replacing the new path.
+    public async Task<bool> RelocateMissingAsync(string pairId, string oldPath, string path, string driveId, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync();
+        using var tx = conn.BeginTransaction();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE OR IGNORE file_records SET relative_path=@new, local_identity=NULL
+            WHERE sync_pair_id=@pair AND relative_path=@old AND is_deleted=0
+              AND (side=@local OR (side=@remote AND drive_file_id=@id))
+            """;
+        cmd.Parameters.AddWithValue("@pair", pairId);
+        cmd.Parameters.AddWithValue("@old", oldPath);
+        cmd.Parameters.AddWithValue("@new", path);
+        cmd.Parameters.AddWithValue("@local", (int)SyncSide.Local);
+        cmd.Parameters.AddWithValue("@remote", (int)SyncSide.Remote);
+        cmd.Parameters.AddWithValue("@id", driveId);
+        if (await cmd.ExecuteNonQueryAsync(ct) != 2) return false;
+        tx.Commit();
+        return true;
+    }
+
     public Task SaveTransferAsync(FileRecord remote, FileRecord local) =>
         CommitTransferAsync(remote, local, clearRetry: true);
 

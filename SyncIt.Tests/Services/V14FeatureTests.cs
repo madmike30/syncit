@@ -300,6 +300,8 @@ public sealed class V14FeatureTests
     [InlineData(false, "file.txt")]
     [InlineData(true, "file.txt")]
     [InlineData(false, "File.txt")]
+    [InlineData(false, "renamed.txt")]
+    [InlineData(true, "renamed.txt")]
     public async Task MissingTrackedFile_RequiresReviewWhenDriveArrivesBeforeWatcher(bool rescan, string name)
     {
         using var root = new TempDirectory();
@@ -314,6 +316,16 @@ public sealed class V14FeatureTests
             items.Count == 1 && items[0].Side == SyncSide.Remote && items[0].DriveFileId == "id"),
             It.IsAny<CancellationToken>()), Times.Once);
         File.Exists(Path.Combine(root.Path, name)).Should().BeFalse();
+        if (name == "renamed.txt")
+        {
+            foreach (var side in new[] { SyncSide.Remote, SyncSide.Local })
+            {
+                (await h.Store.GetRecordAsync(h.Pair.Id, side, "file.txt")).Should().BeNull();
+                (await h.Store.GetRecordAsync(h.Pair.Id, side, name)).Should().NotBeNull();
+            }
+            h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(items =>
+                items[0].RelativePath == name), It.IsAny<CancellationToken>()), Times.Once);
+        }
         h.Drive.VerifyNoOtherCalls();
         await h.Engine.DisposeAsync();
     }
