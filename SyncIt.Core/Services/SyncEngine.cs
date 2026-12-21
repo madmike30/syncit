@@ -124,6 +124,16 @@ public sealed partial class SyncEngine : ISyncEngine
 
     // Semaphore: max 3 concurrent transfers
     private volatile bool _stopping;
+    private long _interruptedTransfers;
+
+    private bool TransferBlocked()
+    {
+        if (_deletionCoordinator.FrozenCount == 0) return false;
+        // A review can close before the caller reaches the checkpoint. Remember
+        // actual skipped work independently of the current review count.
+        Interlocked.Increment(ref _interruptedTransfers);
+        return true;
+    }
     private readonly SemaphoreSlim _cycleLock = new(1, 1);
     private readonly SemaphoreSlim _publicationLock = new(1, 1);
     private readonly SemaphoreSlim _transferSlim = new(3, 3);
@@ -659,6 +669,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
         try
         {
+            var initialInterruptions = Interlocked.Read(ref _interruptedTransfers);
             await RecoverPublicationsAsync(pair, ct);
             var pageToken = await _stateStore.GetPageTokenAsync(pair.Id);
             if (pageToken is null) return true; // not initialized yet
@@ -684,7 +695,11 @@ public sealed partial class SyncEngine : ISyncEngine
                     await ReconcileLocalChangesAsync(pair, ct, reviewOnly: true);
                 if (_deletionCoordinator.FrozenCount > 0) return false;
                 await InitialSyncAsync(pair, ct);
-                if (_deletionCoordinator.FrozenCount > 0) return false;
+                if (_deletionCoordinator.FrozenCount > 0 || initialInterruptions != Interlocked.Read(ref _interruptedTransfers))
+                {
+                    _metrics.EndCycle();
+                    return false;
+                }
                 await _stateStore.SavePageTokenAsync(pair.Id, freshToken);
                 LogActivity(ActivityType.Info, "", details: "Full rescan after Drive change history expired");
                 await _stateStore.SetLastSyncTimeAsync(pair.Id, DateTime.UtcNow);
@@ -743,6 +758,12 @@ public sealed partial class SyncEngine : ISyncEngine
                 var held = deferred.FirstOrDefault(x => x.NewDestination && x.DriveId == change.FileId);
                 if (held != null) await ReleaseRevertedMoveAsync(pair, held, relativePath, ct);
                 await HandleRemoteChangeAsync(change.File, relativePath, pair, ct);
+            }
+
+            if (initialInterruptions != Interlocked.Read(ref _interruptedTransfers))
+            {
+                _metrics.EndCycle();
+                return false;
             }
 
             // Journal the entire page before advancing its checkpoint, with only one review.
@@ -815,7 +836,7 @@ public sealed partial class SyncEngine : ISyncEngine
         var remoteNames = new HashSet<string>(remoteFiles.Keys, PathKey.Comparer);
         _logger.LogInformation("Initial sync: found {Remote} remote files for pair '{Id}'.", remoteFiles.Count, pair.Id);
 
-        if (_deletionCoordinator.FrozenCount > 0) return;
+        if (TransferBlocked()) return;
         // Collect local files and categorize them
         var localFiles = new HashSet<string>(PathKey.Comparer);
         var toUpload = new List<(string absPath, string rel)>();
@@ -851,7 +872,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             localFiles.Add(rel);
 
-            if (_deletionCoordinator.FrozenCount > 0) return;
+            if (TransferBlocked()) return;
             if (!remoteFiles.ContainsKey(rel))
             {
                 await _driveService.EnsureFolderPathAsync(pair.RemoteFolderId, rel.Replace('/', Path.DirectorySeparatorChar), ct);
@@ -865,18 +886,18 @@ public sealed partial class SyncEngine : ISyncEngine
             toBothExist.Count, toUpload.Count, remoteFiles.Count(r => !localFiles.Contains(r.Key)));
 
         await Parallel.ForEachAsync(toBothExist, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token); });
+            async (item, token) => { if (!TransferBlocked()) await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token); });
 
         // Upload local-only files (parallel, bounded concurrency)
         await Parallel.ForEachAsync(toUpload, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await UploadLocalFileAsync(item.absPath, item.rel, pair, token); });
+            async (item, token) => { if (!TransferBlocked()) await UploadLocalFileAsync(item.absPath, item.rel, pair, token); });
 
         // Download remote-only files (parallel, bounded concurrency)
         var toDownload = remoteFiles.Where(r => !localFiles.Contains(r.Key)).ToList();
         await Parallel.ForEachAsync(toDownload, new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token); });
+            async (item, token) => { if (!TransferBlocked()) await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token); });
 
-        if (_deletionCoordinator.FrozenCount > 0) return;
+        if (TransferBlocked()) return;
         // Batch-set all synced files and folders to Synced overlay state (background: thousands of files
         // must not delay "engine started")
         if (_overlayStore is not null)
@@ -1062,12 +1083,12 @@ public sealed partial class SyncEngine : ISyncEngine
         // Process both-exist (hash compare, parallel)
         await Parallel.ForEachAsync(toBothExist,
             new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token); });
+            async (item, token) => { if (!TransferBlocked()) await HandleBothExistAsync(item.rel, item.absPath, item.remoteFile, pair, token); });
 
         // Upload truly new files (parallel)
         await Parallel.ForEachAsync(toUpload,
             new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-            async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await UploadLocalFileAsync(item.absPath, item.rel, pair, token); });
+            async (item, token) => { if (!TransferBlocked()) await UploadLocalFileAsync(item.absPath, item.rel, pair, token); });
 
         // Download remote-only files (files on Drive but not locally)
         var localRels = new HashSet<string>(newLocalFiles.Select(f => f.rel), PathKey.Comparer);
@@ -1087,7 +1108,7 @@ public sealed partial class SyncEngine : ISyncEngine
             _logger.LogInformation("Reconciliation: {Download} remote-only files to download.", toDownloadNew.Count);
             await Parallel.ForEachAsync(toDownloadNew,
                 new ParallelOptions { MaxDegreeOfParallelism = maxConcurrency, CancellationToken = ct },
-                async (item, token) => { if (_deletionCoordinator.FrozenCount == 0) await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token); });
+                async (item, token) => { if (!TransferBlocked()) await DownloadNewRemoteItemAsync(item.Value, item.Key, pair, token); });
         }
     }
 
@@ -1715,7 +1736,7 @@ public sealed partial class SyncEngine : ISyncEngine
         await _transferSlim.WaitAsync(ct);
         try
         {
-            if (_deletionCoordinator.FrozenCount > 0) return;
+            if (TransferBlocked()) return;
             var fileSize = new FileInfo(absolutePath).Length;
             var progress = TransferTracker.Start(pair.Id, relativePath, TransferDirection.Upload, fileSize);
             await SetOverlayAsync(relativePath, OverlaySyncState.Syncing, ct);
@@ -2014,7 +2035,7 @@ public sealed partial class SyncEngine : ISyncEngine
         await _transferSlim.WaitAsync(ct);
         try
         {
-            if (!explicitRestore && _deletionCoordinator.FrozenCount > 0) return false;
+            if (!explicitRestore && TransferBlocked()) return false;
             var totalBytes = file.Size ?? 0;
             if (!restore && !conflictCopy && await HoldMissingTrackedAsync(file, relativePath, pair, ct))
                 return false;
@@ -2081,7 +2102,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             async Task StageAsync(string temporary)
             {
-                if (!explicitRestore && _deletionCoordinator.FrozenCount > 0) throw new ReviewPendingException();
+                if (!explicitRestore && TransferBlocked()) throw new ReviewPendingException();
                 if (conflictCopy) return;
                 var info = new FileInfo(temporary);
                 var staged = new FileRecord
@@ -2097,7 +2118,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 locked = true;
                 await _stateStore.StagePublicationAsync(new(BuildRemoteRecord(pair.Id, relativePath, file), staged), ct);
                 stagedIdentity = staged.LocalIdentity;
-                if (!explicitRestore && _deletionCoordinator.FrozenCount > 0) throw new ReviewPendingException();
+                if (!explicitRestore && TransferBlocked()) throw new ReviewPendingException();
                 if (previous != null) await PreservePreviousAsync();
             }
             var modified = file.ModifiedTimeDateTimeOffset?.UtcDateTime;

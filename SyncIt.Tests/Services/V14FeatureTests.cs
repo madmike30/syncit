@@ -319,6 +319,37 @@ public sealed class V14FeatureTests
     }
 
     [Fact]
+    public async Task LastDownloadPausedForReview_RetriesSamePageOnResume()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var file = new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain", HeadRevisionId = "new" };
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Change>)new[] { new Change { File = file, FileId = "id" } }, "after"));
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(file.Name);
+        var paused = false;
+        var attempts = 0;
+        h.Del.SetupGet(d => d.FrozenCount).Returns(() => paused ? 1 : 0);
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) =>
+            {
+                paused = ++attempts == 1;
+                stream.Write("new"u8);
+            }).Returns(Task.CompletedTask);
+        await h.Engine.TriggerSyncAsync(default);
+        var path = Path.Combine(root.Path, file.Name);
+        File.Exists(path).Should().BeFalse();
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("before");
+        paused = false;
+        await h.Engine.TriggerSyncAsync(default);
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("after");
+        File.ReadAllText(path).Should().Be("new");
+        attempts.Should().Be(2);
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
     public async Task ExpiredDriveCursor_MissingReviewPrecedesTransfersAndRetainsCheckpoint()
     {
         using var root = new TempDirectory();
