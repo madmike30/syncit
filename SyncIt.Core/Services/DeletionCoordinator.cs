@@ -202,7 +202,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         if (remote is null ? del.TriggerReason != "RemovedFromDriveView" :
             remote.Trashed != true || remote.Id != del.DriveFileId) return null;
         var source = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
-        if (source?.DriveFileId != del.DriveFileId || source.ModifiedUtc != del.ModifiedUtc) return null;
+        if (ExportedFiles.IsExportOf(source) || source?.DriveFileId != del.DriveFileId || source.ModifiedUtc != del.ModifiedUtc) return null;
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
         if (baseline is null || baseline.IsDeleted) return null;
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);

@@ -38,6 +38,7 @@ A lightweight, bidirectional Google Drive sync tool for Windows. Keep a local fo
 - **Explorer integration** — sync status icons (✓ synced / ↻ syncing) in Windows Explorer via the Cloud Files API
 - **Robust sync** — no duplicate uploads (looks up existing Drive files first), real renames incl. case-only, waits for files still being written, skips temp/lock files, Unicode (NFC/NFD) and long-path safe, automatic recovery from expired change tokens, rate-limit backoff
 - **Selective sync** — choose specific Drive subfolders; filter files with glob-based include/exclude patterns
+- SyncIt updates an existing Workspace export only when its saved source ID and exported bytes match. Older or modified copies stay intact. Rename the Drive document to a unique name to export a fresh copy. Trashing the document in Drive leaves the local export in place.
 - **Google Docs export** — auto-convert Docs → .docx, Sheets → .xlsx, Slides → .pptx, Drawings → .svg
 - **Windows 11 look** — Fluent-style windows and tray menu, light/dark that follows Windows, your accent color, rounded corners, crisp high-DPI icons
 - **Support tools** — tray menu: About (version), Open Logs Folder, Export Logs (zip with tokens/secrets/emails redacted); crash reports written to the logs folder

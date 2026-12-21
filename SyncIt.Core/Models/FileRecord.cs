@@ -16,7 +16,7 @@ public class FileRecord
     public SyncSide Side       { get; set; }
     public string RelativePath { get; set; } = string.Empty;
 
-    // Remote-side fields (null for local records)
+    // A local Workspace export also records its source ID as proof of origin.
     public string? DriveFileId   { get; set; }
     public string? DriveRevisionId { get; set; }
 
@@ -25,7 +25,7 @@ public class FileRecord
 
     /// <summary>
     /// MD5 hash — matches what Google Drive stores, enabling direct comparison
-    /// without re-hashing. Null for Google Docs (they have no MD5).
+    /// without re-hashing. Null on remote Google Docs. Local exports store the checksum of the exported bytes.
     /// </summary>
     public string? ContentHash   { get; set; }
 

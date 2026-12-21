@@ -236,6 +236,8 @@ public sealed class SyncEngineTests : IAsyncLifetime
             .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.WriteByte(42)).Returns(Task.CompletedTask);
         await _engine.RestoreMissingAsync(item, CancellationToken.None);
         File.ReadAllBytes(Path.Combine(root.Path, "Notes.docx")).Should().Equal((byte)42);
+        _mockStateStore.Verify(s => s.UpsertRecordAsync(It.Is<FileRecord>(r =>
+            r.Side == SyncSide.Local && r.DriveFileId == "doc" && r.ContentHash != null)), Times.Once);
         var second = item with { Id = "second", DriveFileId = "gone" };
         await Assert.ThrowsAsync<InvalidOperationException>(() => _engine.RestoreMissingAsync(second, CancellationToken.None));
         _mockDeletionCoordinator.Verify(d => d.ResolveAsync(_pair.Id,
@@ -271,8 +273,10 @@ public sealed class SyncEngineTests : IAsyncLifetime
         File.ReadAllText(path).Should().Be("mine");
     }
 
-    [Fact]
-    public async Task OccupiedGoogleExport_PreservesLocalAndContinuesPage()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OccupiedGoogleExport_PreservesLocalAndContinuesPage(bool legacy)
     {
         using var root = new TempDirectory();
         _pair.LocalPath = root.Path;
@@ -280,6 +284,13 @@ public sealed class SyncEngineTests : IAsyncLifetime
         await File.WriteAllTextAsync(path, "mine");
         _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");
         _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        if (legacy)
+        {
+            _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, "report.docx"))
+                .ReturnsAsync(new FileRecord { DriveFileId = "report", MimeType = GoogleDocExportMap.DocMime });
+            _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, "report.docx"))
+                .ReturnsAsync(new FileRecord { ContentHash = await HashHelper.ComputeMd5Async(path) });
+        }
         var changes = new[] { "report", "later" }.Select(id =>
             new Google.Apis.Drive.v3.Data.Change
             {
@@ -302,6 +313,31 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockStateStore.Verify(s => s.UpsertRecordAsync(It.Is<FileRecord>(r => r.RelativePath == "report.docx")), Times.Never);
         Directory.Exists(Path.Combine(root.Path, "later")).Should().BeTrue();
         _mockStateStore.Verify(s => s.SavePageTokenAsync(_pair.Id, "new"), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WorkspaceEdit_UpdatesOnlyUnchangedProvenExport(bool modified)
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        const string relative = "doc.docx";
+        var path = Path.Combine(root.Path, relative);
+        await File.WriteAllTextAsync(path, "old");
+        var local = new FileRecord { DriveFileId = "id", SizeBytes = 3,
+            ModifiedUtc = File.GetLastWriteTimeUtc(path), ContentHash = await HashHelper.ComputeMd5Async(path) };
+        if (modified) await File.WriteAllTextAsync(path, "own");
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Remote, relative))
+            .ReturnsAsync(new FileRecord { DriveFileId = "id", MimeType = GoogleDocExportMap.DocMime });
+        _mockStateStore.Setup(s => s.GetRecordAsync(_pair.Id, SyncSide.Local, relative)).ReturnsAsync(local);
+        var doc = new Google.Apis.Drive.v3.Data.File { Id = "id", Name = "doc", MimeType = GoogleDocExportMap.DocMime };
+        _mockDrive.Setup(d => d.ExportGoogleDocAsync("id", It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.Write("new"u8)).Returns(Task.CompletedTask);
+        var handler = typeof(SyncEngine).GetMethod("HandleRemoteChangeAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await (Task)handler.Invoke(_engine, [doc, relative, _pair, CancellationToken.None])!;
+        File.ReadAllText(path).Should().Be(modified ? "own" : "new");
     }
 
     [Fact]

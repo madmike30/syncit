@@ -1297,6 +1297,14 @@ public sealed partial class SyncEngine : ISyncEngine
 
         using var destinationParent = PinnedDirectory.Open(Path.GetDirectoryName(localAbsPath)!);
 
+        // A pre-upgrade remote ID alone is not evidence that SyncIt wrote this file.
+        if (GoogleDocExportMap.IsGoogleDoc(file.MimeType) && Path.Exists(localAbsPath) &&
+            !await IsUnchangedExportAsync(pair, relativePath, localAbsPath, file.Id, ct))
+        {
+            await ReportOccupiedExportAsync(pair, relativePath);
+            return;
+        }
+
         // Case-only rename on Drive ("notes.txt" -> "Notes.txt"): rename the local file too.
         // Windows treats both names as the same file, so the normal rename path missed it.
         if (file.Id is not null &&
@@ -1363,11 +1371,6 @@ public sealed partial class SyncEngine : ISyncEngine
 
             if (Path.Exists(localAbsPath))
             {
-                if (GoogleDocExportMap.TryGetExport(file.MimeType, pair, out _, out _))
-                {
-                    await ReportOccupiedExportAsync(pair, relativePath);
-                    return;
-                }
                 if (!IOFile.Exists(localAbsPath) || string.IsNullOrEmpty(file.Md5Checksum) ||
                     !string.Equals(await HashHelper.ComputeMd5Async(localAbsPath, ct), file.Md5Checksum,
                         StringComparison.OrdinalIgnoreCase))
@@ -1430,6 +1433,9 @@ public sealed partial class SyncEngine : ISyncEngine
         // Find by driveFileId since we only have the ID, not the path
         var found = await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, driveFileId);
         if (found is null || !_globFilter.IsIncluded(found.RelativePath, pair)) return;
+
+        // Workspace exports are local copies. Drive has no binary checksum for them.
+        if (ExportedFiles.IsExportOf(found)) return;
 
         // Check if local file was modified since our baseline — if so, keep it (local wins)
         var localAbsPath = PathHelper.ToAbsolute(pair.LocalPath, found.RelativePath);
@@ -1648,8 +1654,22 @@ public sealed partial class SyncEngine : ISyncEngine
                 using var ms = new MemoryStream();
                 await _driveService.ExportGoogleDocAsync(file.Id, exportMime, ms, ct);
                 ms.Position = 0;
-                if (!restore) ExportedFiles.ClearReadOnly(outputPath); // a read-only target would block the replace
-                await _atomicWriter.WriteAsync(ms, outputPath, null, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct, overwrite: !restore);
+                expectedMd5 = HashHelper.ComputeMd5(ms);
+                ms.Position = 0;
+                // Check again after the network wait, including conflict-resolution downloads.
+                var replaceExport = !restore && Path.Exists(outputPath);
+                if (replaceExport)
+                {
+                    if (!await IsUnchangedExportAsync(pair, relativePath, outputPath, file.Id, ct))
+                    {
+                        TransferTracker.Fail(pair.Id, relativePath, "Export destination changed.");
+                        await SetOverlayAsync(relativePath, OverlaySyncState.Error, ct);
+                        await ReportOccupiedExportAsync(pair, relativePath);
+                        return;
+                    }
+                    ExportedFiles.ClearReadOnly(outputPath);
+                }
+                await _atomicWriter.WriteAsync(ms, outputPath, expectedMd5, file.ModifiedTimeDateTimeOffset?.UtcDateTime, ct, overwrite: replaceExport);
                 if (pair.ExportReadOnly) ExportedFiles.MarkReadOnly(outputPath);
             }
             else if (totalBytes > 5 * 1024 * 1024)
@@ -1692,7 +1712,8 @@ public sealed partial class SyncEngine : ISyncEngine
                 RelativePath = relativePath,
                 SizeBytes    = localInfo.Length,
                 ModifiedUtc  = localInfo.LastWriteTimeUtc,
-                ContentHash  = file.Md5Checksum,
+                DriveFileId  = string.IsNullOrEmpty(exportMime) ? null : file.Id,
+                ContentHash  = expectedMd5,
             });
 
             TransferTracker.Complete(pair.Id, relativePath);
@@ -1714,6 +1735,16 @@ public sealed partial class SyncEngine : ISyncEngine
     // -------------------------------------------------------------------------
     // Conflict resolution
     // -------------------------------------------------------------------------
+
+    private async Task<bool> IsUnchangedExportAsync(SyncPair pair, string relativePath, string path,
+        string? driveId, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(driveId) || !IOFile.Exists(path)) return false;
+        var local = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath);
+        if (local is not { IsDeleted: false, ContentHash.Length: > 0 } || local.DriveFileId != driveId)
+            return false;
+        return string.Equals(await HashHelper.ComputeMd5Async(path, ct), local.ContentHash, StringComparison.OrdinalIgnoreCase);
+    }
 
     private async Task ReportOccupiedExportAsync(SyncPair pair, string relativePath)
     {
