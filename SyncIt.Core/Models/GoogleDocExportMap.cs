@@ -6,6 +6,13 @@ namespace SyncIt.Core.Models;
 /// </summary>
 public static class GoogleDocExportMap
 {
+    public static string LocalPathFor(string? mime, SyncPair pair, string path)
+    {
+        if (TryGetExport(mime, pair, out _, out var ext) && !path.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+            path += ext;
+        return path.Replace('\\', '/');
+    }
+
     /// <summary>Maps Drive MIME → (export MIME, file extension).</summary>
     public static readonly IReadOnlyDictionary<string, (string ExportMime, string Extension)> Map =
         new Dictionary<string, (string, string)>

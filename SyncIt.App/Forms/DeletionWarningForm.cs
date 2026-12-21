@@ -50,7 +50,9 @@ internal sealed class DeletionWarningForm : Form
             groups.Items.Add(new ListViewItem(new[] { string.IsNullOrEmpty(group.Key.Folder) ? "(root)" : group.Key.Folder,
                 group.Count().ToString("N0"), target }) { Tag = _files.Items.Count });
             foreach (var r in group)
-                _files.Items.Add(new ListViewItem(new[] { r.RelativePath, target, r.SizeBytes.ToString("N0") }) { Tag = r });
+                _files.Items.Add(new ListViewItem(new[] {
+                    r.TriggerReason == "RemovedFromDriveView" ? $"[Drive unavailable] {r.RelativePath}" : r.RelativePath,
+                    target, r.SizeBytes.ToString("N0") }) { Tag = r });
         }
         _files.EndUpdate();
         groups.ItemActivate += (_, _) =>

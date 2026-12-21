@@ -80,7 +80,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var validation = await _validator.ValidateAsync(pair, pendingDeletions, ct);
 
         if (validation.ShouldFreeze || FrozenCount > 0 ||
-            validation.ApprovedDeletions.Any(d => d.TriggerReason is "MissingAtStartup" or "FolderDeletedLocally"))
+            validation.ApprovedDeletions.Any(d => d.TriggerReason is "MissingAtStartup" or "FolderDeletedLocally" or "RemovedFromDriveView"))
         {
             // Retroactively freeze ALL existing Pending deletions for this pair
             var retroFrozen = await _journal.FreezeAllPendingAsync(pair.Id, ct);
@@ -188,8 +188,11 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
     {
         if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair) || string.IsNullOrEmpty(del.DriveFileId)) return false;
         var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
-        // A missing response may mean lost permissions. Require explicit trash metadata.
-        if (remote?.Trashed != true || remote.Id != del.DriveFileId) return false;
+        // A removal could be lost access. Only a reviewed removal may proceed on a 404.
+        if (remote is null ? del.TriggerReason != "RemovedFromDriveView" :
+            remote.Trashed != true || remote.Id != del.DriveFileId) return false;
+        var source = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, del.RelativePath);
+        if (source?.DriveFileId != del.DriveFileId || source.ModifiedUtc != del.ModifiedUtc) return false;
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
         if (baseline is null || baseline.IsDeleted) return false;
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
@@ -209,7 +212,8 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var remote = await _driveService.GetFileAsync(del.DriveFileId, ct);
         if (remote is null || remote.Trashed == true || remote.Id != del.DriveFileId) return false;
         var relative = await _driveService.GetRelativePathAsync(del.DriveFileId, pair.RemoteFolderId, ct);
-        if (!string.Equals(relative, del.RelativePath, StringComparison.OrdinalIgnoreCase)) return false;
+        if (relative is null || !PathKey.Comparer.Equals(
+            GoogleDocExportMap.LocalPathFor(remote.MimeType, pair, relative), del.RelativePath)) return false;
         if (remote.MimeType == "application/vnd.google-apps.folder")
         {
             // A startup path is never authority to trash a container.

@@ -118,6 +118,24 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RestoreGoogleDocument_UsesLocalExportExtension()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        _pair.ExportGoogleDocs = true;
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote, relativePath: "Notes.docx", status: DeletionStatus.Frozen);
+        item.DriveFileId = "doc";
+        var doc = new Google.Apis.Drive.v3.Data.File { Id = "doc", Name = "Notes", MimeType = "application/vnd.google-apps.document" };
+        _mockGlobFilter.Setup(f => f.IsIncluded(item.RelativePath, _pair)).Returns(true);
+        _mockDrive.Setup(d => d.GetFileAsync("doc", It.IsAny<CancellationToken>())).ReturnsAsync(doc);
+        _mockDrive.Setup(d => d.GetRelativePathAsync("doc", _pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync("Notes");
+        _mockDrive.Setup(d => d.ExportGoogleDocAsync("doc", It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.WriteByte(42)).Returns(Task.CompletedTask);
+        await _engine.RestoreMissingAsync(item, CancellationToken.None);
+        File.ReadAllBytes(Path.Combine(root.Path, "Notes.docx")).Should().Equal((byte)42);
+    }
+
+    [Fact]
     public async Task RemoteFailure_DoesNotAdvanceChangeToken()
     {
         _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Hold ambiguous Drive removals for explicit review and normalize Google document exports during recovery.
 - Never trash folders based on a missing startup path. Compare new files with Drive after a hold before processing live changes.
 - Verify Windows branch builds with an exact-revision CI gate and refresh the native SQLite bundle.
 - Hold missing startup files for one review per pair. Show the frozen count, affected folders, individual targets and sizes. Keep unselected items on hold.

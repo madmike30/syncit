@@ -303,7 +303,8 @@ public sealed partial class SyncEngine : ISyncEngine
             throw new InvalidOperationException("This item cannot be restored automatically.");
         var file = await _driveService.GetFileAsync(item.DriveFileId, ct);
         if (file is null || file.Trashed == true || file.Id != item.DriveFileId ||
-            await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) != item.RelativePath)
+            await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) is not { } remotePath ||
+            !PathKey.Comparer.Equals(GetRemoteSyncRelativePath(file, remotePath), item.RelativePath))
             throw new InvalidOperationException("The Drive item has changed. Review it again.");
         var path = PathHelper.ToAbsolute(_pair.LocalPath, item.RelativePath);
         if (IOFile.Exists(path) || Directory.Exists(path) || !Directory.Exists(_pair.LocalPath))
@@ -620,7 +621,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (change.File is null || change.File.Trashed == true || change.Removed == true)
                 {
                     if (change.FileId is not null)
-                        await HandleRemoteDeleteAsync(change.FileId, pair, ct);
+                        await HandleRemoteDeleteAsync(change.FileId, change.File?.Trashed == true, pair, ct);
                     continue;
                 }
 
@@ -1379,7 +1380,7 @@ public sealed partial class SyncEngine : ISyncEngine
         await DownloadRemoteFileAsync(file, relativePath, pair, ct);
     }
 
-    private async Task HandleRemoteDeleteAsync(string driveFileId, SyncPair pair, CancellationToken ct)
+    private async Task HandleRemoteDeleteAsync(string driveFileId, bool confirmedTrash, SyncPair pair, CancellationToken ct)
     {
         if (!SyncModePolicy.AllowsLocalDeleteFromRemote(pair)) return; // backup only: never delete on the PC
         // Find by driveFileId since we only have the ID, not the path
@@ -1415,7 +1416,7 @@ public sealed partial class SyncEngine : ISyncEngine
             Side          = SyncSide.Local,   // we're deleting the LOCAL copy
             SizeBytes     = found.SizeBytes,
             ModifiedUtc   = found.ModifiedUtc,
-            TriggerReason = "DeletedRemotely",
+            TriggerReason = confirmedTrash ? "DeletedRemotely" : "RemovedFromDriveView",
         };
 
         await _deletionCoordinator.SubmitAsync(pair, new[] { deletion }, ct);
@@ -1869,12 +1870,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private string GetRemoteSyncRelativePath(Google.Apis.Drive.v3.Data.File file, string relativePath)
     {
-        if (GoogleDocExportMap.TryGetExport(file.MimeType, _pair, out _, out var ext))
-            return (relativePath.EndsWith(ext, StringComparison.OrdinalIgnoreCase)
-                ? relativePath
-                : relativePath + ext).Replace('\\', '/');
-
-        return relativePath;
+        return GoogleDocExportMap.LocalPathFor(file.MimeType, _pair, relativePath);
     }
 
     /// <summary>Set overlay state for a file (if overlay store is available).</summary>

@@ -238,6 +238,31 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RemovedFromDriveView_MustBeReviewedBeforeLocalTrash()
+    {
+        Directory.CreateDirectory(_pair.LocalPath);
+        var name = Guid.NewGuid().ToString() + ".txt";
+        var path = Path.Combine(_pair.LocalPath, name);
+        await File.WriteAllTextAsync(path, "example");
+        var item = TestHelpers.CreateDeletionRecord(relativePath: name);
+        item.TriggerReason = "RemovedFromDriveView";
+        item.DriveFileId = "missing";
+        var local = TestHelpers.CreateFileRecord(relativePath: name, contentHash: await HashHelper.ComputeMd5Async(path),
+            modifiedUtc: File.GetLastWriteTimeUtc(path));
+        local.SizeBytes = new FileInfo(path).Length;
+        var remote = TestHelpers.CreateFileRecord(relativePath: name, side: SyncSide.Remote, modifiedUtc: item.ModifiedUtc);
+        remote.DriveFileId = item.DriveFileId;
+        await _stateStore.UpsertRecordAsync(local);
+        await _stateStore.UpsertRecordAsync(remote);
+        (await _coordinator.SubmitAsync(_pair, [item])).Should().BeTrue();
+        await _coordinator.ExecuteApprovedAsync(_pair);
+        File.Exists(path).Should().BeTrue();
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
+        await _coordinator.ExecuteApprovedAsync(_pair);
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
     public async Task ReappearedLocalFile_PreventsDriveTrash()
     {
         var path = Path.GetTempFileName();
