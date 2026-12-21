@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Recheck the live Drive path and version after a Restore transfer and before publishing the staged file.
 - Reserve only the reviewed Drive ID, release its old name for reuse and resolve live ancestors before restoring.
 - Keep reviewed Drive IDs excluded through later renames and refresh a stale Restore review before writing to a new path.
 - Carry missing-file review across a concurrent Drive rename, including during a download. Restore and Keep use the current Drive path.

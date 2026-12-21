@@ -372,6 +372,44 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData("parent")]
+    [InlineData("revision")]
+    [InlineData("trash")]
+    public async Task Restore_RechecksDriveBeforePublishing(string change)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        const string before = "old/file.txt";
+        var item = new DeletionRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = before, DriveFileId = "id", TriggerReason = "DeletedLocally" };
+        foreach (var side in new[] { SyncSide.Remote, SyncSide.Local })
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                RelativePath = before, DriveFileId = "id" });
+        var sent = false;
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            new DriveFile { Id = "id", Name = "file.txt", MimeType = "text/plain",
+                Trashed = sent && change == "trash", HeadRevisionId = sent && change == "revision" ? "two" : "one" });
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => sent && change == "parent" ? "new/file.txt" : before);
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) =>
+            {
+                stream.WriteByte(42);
+                sent = true;
+            }).Returns(Task.CompletedTask);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Engine.RestoreMissingAsync(item, default));
+        sent.Should().BeTrue();
+        File.Exists(Path.Combine(root.Path, before)).Should().BeFalse();
+        File.Exists(Path.Combine(root.Path, "new/file.txt")).Should().BeFalse();
+        (await h.Store.PendingPublicationsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        if (change == "parent")
+            h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(rows =>
+                rows.Single().RelativePath == "new/file.txt"), It.IsAny<CancellationToken>()), Times.Once);
+        else h.Del.VerifyNoOtherCalls();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task KeepBeforeDriveRename_ExcludesTheSameIdOnLaterChanges()
     {
@@ -594,7 +632,7 @@ public sealed class V14FeatureTests
                 DriveFileId = "id", DriveRevisionId = "one" });
             File.WriteAllText(path, "second edit");
             await Invoke(h.Engine, "DownloadRemoteFileAsync", file, name, h.Pair, CancellationToken.None, false,
-                new FileRecord { ContentHash = hash, LocalIdentity = VerifiedFileMove.ReadIdentity(path) }, false, false);
+                new FileRecord { ContentHash = hash, LocalIdentity = VerifiedFileMove.ReadIdentity(path) }, false, null);
         }
         else
         {

@@ -381,7 +381,7 @@ public sealed partial class SyncEngine : ISyncEngine
         }
     }
 
-    public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
+    private async Task<DriveFile> ReviewedFileAsync(DeletionRecord item, CancellationToken ct)
     {
         if (item.ManualOnly || item.SyncPairId != _pair.Id || item.Side != SyncSide.Remote || item.DriveFileId is null ||
             item.TriggerReason == "FolderDeletedLocally" || !_globFilter.IsIncluded(item.RelativePath, _pair))
@@ -392,6 +392,12 @@ public sealed partial class SyncEngine : ISyncEngine
             await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) is not { } remotePath)
             throw new InvalidOperationException("The Drive item has changed. Review it again.");
         await ValidateReviewNameAsync(item, file, remotePath, ct);
+        return file;
+    }
+
+    public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
+    {
+        var file = await ReviewedFileAsync(item, ct);
         var path = PathHelper.ToAbsolute(_pair.LocalPath, item.RelativePath);
         var folder = file.MimeType == "application/vnd.google-apps.folder";
         if (IOFile.Exists(path) || (!folder && Directory.Exists(path)) || !Directory.Exists(_pair.LocalPath))
@@ -410,8 +416,9 @@ public sealed partial class SyncEngine : ISyncEngine
             finally { _publicationLock.Release(); }
         }
         // A selected child may have created its parent during an earlier restore.
-        if (!folder || !Directory.Exists(path))
-            await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true, explicitRestore: true);
+        if ((!folder || !Directory.Exists(path)) &&
+            !await DownloadRemoteFileAsync(file, item.RelativePath, _pair, ct, restore: true, review: item))
+            throw new IOException("Restore did not publish a file.");
         var restored = folder ? Directory.Exists(path) : IOFile.Exists(path);
         if (!restored) throw new IOException("Restore could not be verified.");
         // Finish each successful file before attempting the next or observing shutdown.
@@ -2156,8 +2163,9 @@ public sealed partial class SyncEngine : ISyncEngine
         string relativePath,
         SyncPair pair,
         CancellationToken ct, bool restore = false, FileRecord? conflictLocal = null, bool conflictCopy = false,
-        bool explicitRestore = false)
+        DeletionRecord? review = null)
     {
+        var explicitRestore = review != null;
         if (pair.KeepsDriveItem(file.Id) || (!explicitRestore && !SyncModePolicy.AllowsDownload(pair)))
         {
             _logger.LogDebug("Backup mode: not downloading '{Path}'.", relativePath);
@@ -2298,6 +2306,18 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (staged.LocalIdentity is null) throw new IOException("Cannot identify the staged download.");
                 await _publicationLock.WaitAsync(ct);
                 locked = true;
+                if (review != null)
+                {
+                    // A long transfer can outlive a move, trash or replacement.
+                    // Check the live ID, complete path and revision at publication.
+                    var current = await ReviewedFileAsync(review, ct);
+                    if (current.HeadRevisionId != file.HeadRevisionId ||
+                        current.ModifiedTimeDateTimeOffset != file.ModifiedTimeDateTimeOffset ||
+                        current.MimeType != file.MimeType ||
+                        !string.Equals(current.Md5Checksum, file.Md5Checksum, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("The Drive version changed during restore. Review it again.");
+                    ct.ThrowIfCancellationRequested();
+                }
                 await _stateStore.StagePublicationAsync(new(BuildRemoteRecord(pair.Id, relativePath, file), staged), ct);
                 stagedIdentity = staged.LocalIdentity;
                 if (!explicitRestore && TransferBlocked()) throw new ReviewPendingException();
