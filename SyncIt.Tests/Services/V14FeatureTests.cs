@@ -495,6 +495,8 @@ public sealed class V14FeatureTests
         settings.IsQuietSnapshot(current).Should().BeTrue();
         settings.Save(stale);
         settings.IsQuietSnapshot(stale).Should().BeFalse();
+        settings.Update(c => c.PollIntervalSeconds = 57);
+        settings.Load().PollIntervalSeconds.Should().Be(57);
         var options = new System.Text.Json.JsonSerializerOptions
             { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
         var disk = System.Text.Json.JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(path), options)!;

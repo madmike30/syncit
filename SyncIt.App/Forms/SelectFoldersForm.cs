@@ -356,7 +356,7 @@ public sealed class SelectFoldersForm : Form
 
         try
         {
-            _settingsFile.SelectFolders(_pair.Id, selected);
+            _settingsFile.Update(c => c.SyncPairs.Single(p => p.Id == _pair.Id).SelectedSubfolders = selected);
         }
         catch (Exception ex)
         {

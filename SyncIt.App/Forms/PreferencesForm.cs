@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using System.Text.Json;
 using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 
@@ -13,25 +12,6 @@ public sealed class PreferencesForm : Form
     private static readonly Color CardBorder = Color.FromArgb(225, 228, 232);
     private static readonly Color AccentBlue = Color.FromArgb(0, 102, 204);
     private static readonly Color SubtleText = Color.FromArgb(100, 110, 120);
-
-    private static readonly string ConfigPath =
-        PathHelper.Expand(@"%APPDATA%\SyncIt\syncit.json");
-
-    private static readonly JsonSerializerOptions ReadOpts = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling         = JsonCommentHandling.Skip,
-        AllowTrailingCommas         = true,
-        Converters                  = { new System.Text.Json.Serialization.JsonStringEnumConverter() },
-    };
-
-    private static readonly JsonSerializerOptions WriteOpts = new()
-    {
-        PropertyNamingPolicy   = JsonNamingPolicy.CamelCase,
-        WriteIndented          = true,
-        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
-        Converters             = { new System.Text.Json.Serialization.JsonStringEnumConverter() },
-    };
 
     private SyncConfig _config = null!;
 
@@ -50,31 +30,20 @@ public sealed class PreferencesForm : Form
         BuildUI();
     }
 
-    private void LoadConfig()
-    {
-        if (File.Exists(ConfigPath))
-        {
-            var json = File.ReadAllText(ConfigPath);
-            _config = JsonSerializer.Deserialize<SyncConfig>(json, ReadOpts) ?? new SyncConfig();
-        }
-        else
-        {
-            _config = new SyncConfig();
-        }
-    }
+    private void LoadConfig() => _config = SyncItApp.SettingsFile.Load();
 
     private void SaveConfig()
     {
-        _config.PollIntervalSeconds     = (int)_pollInterval.Value;
-        _config.MaxDeletionsPerCycle     = (int)_maxDeletions.Value;
-        _config.DeletionGraceCycles     = (int)_graceCycles.Value;
-        _config.MaxUploadKBps           = (int)_uploadLimit.Value;
-        _config.MaxDownloadKBps         = (int)_downloadLimit.Value;
-        _config.ActivityLogRetentionDays = (int)_activityRetention.Value;
-
-        var dir = Path.GetDirectoryName(ConfigPath);
-        if (dir is not null) Directory.CreateDirectory(dir);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(_config, WriteOpts));
+        // A safety review can finish while this dialog is open. Edit only these fields.
+        SyncItApp.SettingsFile.Update(latest =>
+        {
+            latest.PollIntervalSeconds     = (int)_pollInterval.Value;
+            latest.MaxDeletionsPerCycle     = (int)_maxDeletions.Value;
+            latest.DeletionGraceCycles     = (int)_graceCycles.Value;
+            latest.MaxUploadKBps           = (int)_uploadLimit.Value;
+            latest.MaxDownloadKBps         = (int)_downloadLimit.Value;
+            latest.ActivityLogRetentionDays = (int)_activityRetention.Value;
+        });
     }
 
     private ComboBox _themeBox = null!;

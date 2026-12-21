@@ -26,13 +26,6 @@ public sealed partial class SyncItApp : ApplicationContext
 
     internal static readonly SyncConfigFile SettingsFile = new(ConfigPath);
 
-    private static readonly JsonSerializerOptions WriteOpts = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        WriteIndented               = true,
-        Converters                  = { new JsonStringEnumConverter() },
-    };
-
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -128,7 +121,7 @@ public sealed partial class SyncItApp : ApplicationContext
             {
                 _logger.LogInformation("No config file found at {Path}. Creating a default one.", ConfigPath);
                 Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
-                await File.WriteAllTextAsync(ConfigPath, JsonSerializer.Serialize(new SyncConfig(), WriteOpts), ct);
+                SettingsFile.Save(new SyncConfig(), ct: ct);
             }
 
             _config = JsonSerializer.Deserialize<SyncConfig>(
@@ -154,13 +147,7 @@ public sealed partial class SyncItApp : ApplicationContext
                     pair.RemoteFolderName = "My Drive";
 
                     // Save migrated config
-                    var writeOpts = new JsonSerializerOptions
-                    {
-                        PropertyNameCaseInsensitive = true,
-                        WriteIndented               = true,
-                        Converters                  = { new JsonStringEnumConverter() },
-                    };
-                    await File.WriteAllTextAsync(ConfigPath, JsonSerializer.Serialize(_config, writeOpts), ct);
+                    SettingsFile.Save(_config, ct: ct);
 
                     // Reset state DBs since the remote root changed
                     foreach (var db in new[] { _config.StateDbPath, _config.DeleteJournalPath })

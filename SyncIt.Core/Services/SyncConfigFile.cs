@@ -25,13 +25,17 @@ public sealed class SyncConfigFile(string path)
             return _quietSnapshot is not null && _quietSnapshot == JsonSerializer.Serialize(config, Options);
     }
 
-    public void SelectFolders(string pairId, List<string> selected)
+    public SyncConfig Load()
+    {
+        lock (_gate) return File.Exists(path) ? Read() : new SyncConfig();
+    }
+
+    public void Update(Action<SyncConfig> apply)
     {
         lock (_gate)
         {
-            var latest = Read();
-            var pair = latest.SyncPairs.Single(p => p.Id == pairId);
-            pair.SelectedSubfolders = selected;
+            var latest = File.Exists(path) ? Read() : new SyncConfig();
+            apply(latest);
             Publish(latest, CancellationToken.None);
             _quietSnapshot = null;
         }

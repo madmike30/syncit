@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Apply advanced preferences to the latest file so an open dialog cannot roll back a completed safety review.
 - Commit cloud exclusions against current settings under one writer lock. Preserve them across concurrent decisions and stale settings windows.
 - Suppress only the matching watcher event after a successful local move. Failed moves leave edits visible.
 - Review missing tracked children on a single folder event. Keep cross-volume files intact and show manual-only notices. Preserve previous setup decisions for inspection without executing them.
