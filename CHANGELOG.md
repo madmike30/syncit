@@ -3,6 +3,7 @@
 ## 1.5.0 - Release candidate
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
 - Protect originals through refresh publication and state commit. Keep conflicting edits outside automatic cleanup.
+- Clarify that folder removal propagation from 1.4 is retired.
 - Send missing tracked files to review when a poll or rescan precedes the local watcher. Only explicit Restore may recreate them.
 - Serialize scheduled and manual Drive cycles per pair. Preserve the actual remote path spelling when comparing inventories.
 - Keep the same tracked Workspace retry after a full rescan as after a normal Drive change.
