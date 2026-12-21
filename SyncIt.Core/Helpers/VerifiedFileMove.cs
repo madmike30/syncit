@@ -47,7 +47,7 @@ internal static class VerifiedFileMove
     // Hash and rename through one Windows handle. Deny writers and replacement throughout.
     // A sharing violation or cross-volume destination must never fall back to a path-based move.
     internal static async Task<string?> TryMoveAsync(string path, Func<string> destinationPath,
-        string expectedHash, Action suppress, CancellationToken ct)
+        string expectedHash, Action suppress, CancellationToken ct, bool copyToTrash = false)
     {
         const uint readAndDelete = 0x80000000 | 0x00010000;
         const uint openExisting = 3;
@@ -62,6 +62,11 @@ internal static class VerifiedFileMove
 
         var destination = Path.GetFullPath(destinationPath());
         using var parent = PinnedDirectory.Open(Path.GetDirectoryName(destination)!);
+        if (copyToTrash)
+        {
+            await CopyToTrashAsync(file, destination, hash, suppress, ct);
+            return destination;
+        }
         // FILE_RENAME_INFO starts with flags, an aligned null root handle and a DWORD byte count.
         var name = System.Text.Encoding.Unicode.GetBytes(destination);
         int lengthOffset = 2 * IntPtr.Size;
@@ -74,6 +79,27 @@ internal static class VerifiedFileMove
         if (!SetFileInformationByHandle(handle, fileRenameInfo, info, info.Length))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         return destination;
+    }
+
+    // Copy across volumes only through locked handles. Retain the source on every
+    // failure until the independent trash copy is flushed and verified on readback.
+    private static async Task CopyToTrashAsync(FileStream source, string destination, byte[] hash,
+        Action suppress, CancellationToken ct)
+    {
+        source.Position = 0;
+        await using var saved = new FileStream(destination, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        await source.CopyToAsync(saved, ct);
+        saved.Flush(flushToDisk: true);
+        saved.Position = 0;
+        var check = await System.Security.Cryptography.MD5.HashDataAsync(saved, ct);
+        if (saved.Length != source.Length || !hash.SequenceEqual(check))
+            throw new IOException("Trash copy verification failed. Original retained.");
+        ct.ThrowIfCancellationRequested();
+        suppress();
+        // FILE_DISPOSITION_INFO applies to the already verified file, never a replacement by name.
+        const int fileDispositionInfo = 4;
+        if (!SetFileInformationByHandle(source.SafeFileHandle, fileDispositionInfo, [1], 1))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
     internal static bool MatchesPath(SafeFileHandle handle, string path)

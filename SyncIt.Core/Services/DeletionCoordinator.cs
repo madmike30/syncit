@@ -113,17 +113,19 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
 
     public async Task ExecuteApprovedAsync(SyncPair pair, CancellationToken ct = default)
     {
+        bool needsReview;
         await _gate.WaitAsync(ct);
         try
         {
             if (await _journal.CountPendingAsync(pair.Id, ct) != await _journal.CountActivePendingAsync(pair.Id, ct))
                 return;
-            await ExecuteReadyAsync(pair, ct);
+            needsReview = await ExecuteReadyAsync(pair, ct);
         }
         finally { _gate.Release(); }
+        if (needsReview) await RenotifyFrozenAsync(pair.Id, ct);
     }
 
-    private async Task ExecuteReadyAsync(SyncPair pair, CancellationToken ct)
+    private async Task<bool> ExecuteReadyAsync(SyncPair pair, CancellationToken ct)
     {
         // Tick grace cycles for all pending deletions — items reaching 0 execute below
         await _journal.DecrementAllPendingGraceCyclesAsync(pair.Id, ct);
@@ -171,9 +173,10 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
                 if (attempts >= 3)
                 {
                     _logger.LogError(ex,
-                        "Deletion of '{Path}' failed 3 times — cancelling permanently.",
+                        "Deletion of '{Path}' failed 3 times — returning to review.",
                         record.RelativePath);
-                    await _journal.UpdateStatusAsync(record.Id, DeletionStatus.Cancelled, ct: ct);
+                    await _journal.UpdateStatusAsync(record.Id, DeletionStatus.Frozen, ct: ct);
+                    return true;
                 }
                 else
                 {
@@ -183,6 +186,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
                 }
             }
         }
+        return false;
     }
 
     private async Task<string?> TrashUnchangedLocalAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)

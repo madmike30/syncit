@@ -137,7 +137,10 @@ public sealed class DeletionJournal : IDisposable
         cmd.Parameters.AddWithValue("@frozen", (int)DeletionStatus.Frozen);
         await using var remember = conn.CreateCommand();
         remember.Transaction = tx;
-        remember.CommandText = "INSERT INTO deletion_approvals(id) VALUES (@id)";
+        remember.CommandText = """
+            INSERT OR IGNORE INTO deletion_approvals(id) VALUES (@id);
+            UPDATE deletion_failures SET attempts=0 WHERE id=@id;
+            """;
         var approvedId = remember.Parameters.Add("@id", SqliteType.Text);
         var key = cmd.Parameters.Add("@id", SqliteType.Text);
         foreach (var id in ids)

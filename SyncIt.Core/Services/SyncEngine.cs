@@ -1232,22 +1232,39 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, ev.RelativePath);
-        // A folder can gain children between a Drive listing and a trash request.
-        // Leave the container intact. Child files have their own baseline and review.
-        if (baseline is null || baseline.MimeType == "application/vnd.google-apps.folder") return;
-
-        var deletion = new DeletionRecord
+        // A directory move out of the watched tree may produce only one event. Group
+        // missing tracked children, never the container or a similarly named sibling.
+        var missing = new List<DeletionRecord>();
+        void Add(FileRecord remote)
         {
-            SyncPairId    = pair.Id,
-            RelativePath  = ev.RelativePath,
-            Side          = SyncSide.Remote,  // we're deleting the REMOTE copy
-            DriveFileId   = baseline.DriveFileId,
-            SizeBytes     = baseline.SizeBytes,
-            ModifiedUtc   = baseline.ModifiedUtc,
-            TriggerReason = "DeletedLocally",
-        };
+            if (remote.IsDeleted || remote.DriveFileId is null || remote.MimeType == "application/vnd.google-apps.folder" ||
+                !_globFilter.IsIncluded(remote.RelativePath, pair) ||
+                Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, remote.RelativePath))) return;
+            missing.Add(new DeletionRecord
+            {
+                SyncPairId = pair.Id, RelativePath = remote.RelativePath, Side = SyncSide.Remote,
+                DriveFileId = remote.DriveFileId, SizeBytes = remote.SizeBytes,
+                ModifiedUtc = remote.ModifiedUtc, TriggerReason = "DeletedLocally"
+            });
+        }
 
-        await _deletionCoordinator.SubmitAsync(pair, new[] { deletion }, ct);
+        if (baseline is not null && baseline.MimeType != "application/vnd.google-apps.folder")
+            Add(baseline);
+        else
+        {
+            var prefix = PathHelper.Normalize(ev.RelativePath).TrimEnd('/') + "/";
+            var children = new List<string>();
+            await foreach (var local in _stateStore.StreamRecordsAsync(pair.Id, SyncSide.Local, ct))
+                if (!local.IsDeleted && PathHelper.Normalize(local.RelativePath).StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    children.Add(local.RelativePath);
+            foreach (var child in children)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, child) is { } remote)
+                    Add(remote);
+            }
+        }
+        if (missing.Count > 0) await _deletionCoordinator.SubmitAsync(pair, missing, ct);
 
         // Remove overlay state for deleted file
         if (_overlayStore is not null)

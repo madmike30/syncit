@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Review missing tracked children on a single folder event. For cross-volume trash, flush and verify a locked copy before retiring the original by handle.
 - Ignore atomic download rename notifications even before the destination cooldown starts.
 - Validate and hold destination directories during writes and renames. Refuse redirected paths and preserve the original file.
 - Rename identical local copies in place for Drive moves. Surface occupied destinations and retain the change checkpoint for retry.
@@ -21,7 +22,7 @@
 - Verify Windows branch builds with an exact-revision CI gate and refresh the native SQLite bundle.
 - Hold missing startup files for one review per pair. Show the frozen count, affected folders, individual targets and sizes. Keep unselected items on hold.
 - Support literal cloud-only exclusions, restoring missing files without overwriting a new local copy, and confirming a specific reviewed selection.
-- Recheck file identity and local state before trash operations. Freeze batches affecting at least three items and 20% of the local baseline. Persist failure counts and stop after three attempts.
+- Recheck file identity and local state before trash operations. Freeze batches affecting at least three items and 20% of the local baseline. Persist failure counts and return failed local trash actions to review after three attempts.
 - Save Drive checkpoints after processing changes. Share remote inventory across preview, initial sync and reconciliation. Show duplicate names in the metadata preview.
 - Launch the installed copy from both Windows shortcuts instead of a potentially stale publish directory.
 

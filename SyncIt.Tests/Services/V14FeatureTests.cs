@@ -424,6 +424,31 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DirectoryOnlyDelete_ReviewsTrackedIncludedChildrenInOneBatch(bool trackedParent)
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path, p => p.CloudOnlyPaths = ["gone/private"], new GlobFilter());
+        if (trackedParent)
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+                RelativePath = "gone", DriveFileId = "parent", MimeType = "application/vnd.google-apps.folder" });
+        foreach (var name in new[] { "gone/first", "gone/sub/second", "gone/private/third", "gone-other/file", "gone/cloud" })
+            foreach (var side in new[] { SyncSide.Local, SyncSide.Remote })
+                if (side == SyncSide.Remote || name != "gone/cloud")
+                    await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                        RelativePath = name, DriveFileId = name, MimeType = "text/plain" });
+        await Invoke(h.Engine, "HandleLocalDeleteAsync", new ChangeEvent { SyncPairId = h.Pair.Id,
+            Kind = ChangeKind.Deleted, RelativePath = "gone" }, h.Pair, CancellationToken.None);
+        h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(rows =>
+            rows.Count == 2 && rows.All(r => r.Side == SyncSide.Remote) &&
+            rows.Any(r => r.RelativePath == "gone/first") && rows.Any(r => r.RelativePath == "gone/sub/second")),
+            It.IsAny<CancellationToken>()), Times.Once);
+        h.Drive.VerifyNoOtherCalls();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task ExistingFolderBaseline_KeepsDriveFolderOnLiveDelete()
     {

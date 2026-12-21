@@ -150,6 +150,33 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         pending.Should().Be(0); // cancelled, not pending
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CrossVolumeTrash_VerifiesCopyAndPreservesSourceOnCollision(bool collision)
+    {
+        using var root = new TempDirectory();
+        var source = Path.Combine(root.Path, "test.txt");
+        var target = Path.Combine(root.Path, "trash.txt");
+        await File.WriteAllTextAsync(source, "verified");
+        if (collision) await File.WriteAllTextAsync(target, "other");
+        var hash = await HashHelper.ComputeMd5Async(source);
+        Task<string?> Move() => VerifiedFileMove.TryMoveAsync(source, () => target, hash, () => { },
+            CancellationToken.None, copyToTrash: true);
+        if (collision)
+        {
+            await Assert.ThrowsAsync<IOException>(Move);
+            File.ReadAllText(source).Should().Be("verified");
+            File.ReadAllText(target).Should().Be("other");
+        }
+        else
+        {
+            (await Move()).Should().Be(target);
+            File.ReadAllText(target).Should().Be("verified");
+            File.Exists(source).Should().BeFalse();
+        }
+    }
+
     [Fact]
     public async Task LocalTrash_RefusesRedirectedTrashRoot()
     {
@@ -432,6 +459,12 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         _mockDrive.Setup(d => d.GetFileAsync("drive", It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
         for (int i = 0; i < 5; i++) await _coordinator.ExecuteApprovedAsync(_pair);
         _mockDrive.Verify(d => d.GetFileAsync("drive", It.IsAny<CancellationToken>()), Times.Exactly(3));
+        _coordinator.FrozenCount.Should().Be(1);
+        (await _journal.CountActivePendingAsync(_pair.Id)).Should().Be(0);
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
+        for (int i = 0; i < 4; i++) await _coordinator.ExecuteApprovedAsync(_pair);
+        _mockDrive.Verify(d => d.GetFileAsync("drive", It.IsAny<CancellationToken>()), Times.Exactly(6));
+        await _coordinator.ResolveAsync(_pair.Id, [item.Id], false);
         (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
     }
 
