@@ -53,6 +53,7 @@ public interface IFileStateStore : IDisposable
     Task DeletePairAsync(string syncPairId);
     Task DeferDownloadAsync(string pairId, DeferredDownload item, CancellationToken ct);
     Task<IReadOnlyList<DeferredDownload>> DeferredDownloadsAsync(string pairId, CancellationToken ct);
+    Task ClearDestinationAsync(string pairId, string driveId, string heldPath, CancellationToken ct);
     Task ForgetDownloadAsync(string pairId, string driveId, CancellationToken ct);
 
     // -------------------------------------------------------------------------

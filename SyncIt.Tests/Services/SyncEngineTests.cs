@@ -28,6 +28,8 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _config = TestHelpers.CreateTestSyncConfig();
         _mockDrive = new Mock<IGoogleDriveService>();
         _mockStateStore = new Mock<IFileStateStore>();
+        _mockStateStore.Setup(s => s.DeferredDownloadsAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<DeferredDownload>());
         _mockConflictResolver = new Mock<IConflictResolver>();
         _mockDeletionCoordinator = new Mock<IDeletionCoordinator>();
         _mockGlobFilter = new Mock<IGlobFilter>();
@@ -573,7 +575,8 @@ public sealed class SyncEngineTests : IAsyncLifetime
         {
             File.ReadAllText(path).Should().Be(collision ? "later" : "new");
             if (!collision)
-                File.ReadAllText(Directory.GetFiles(_config.LocalTrashPath, relative, SearchOption.AllDirectories).Single()).Should().Be("mine");
+                File.ReadAllText(Directory.GetFiles(Path.Combine(_config.LocalTrashPath, _pair.Id, "Protected"),
+                    relative, SearchOption.AllDirectories).Single()).Should().Be("mine");
         }
         if (collision)
             _activity.Verify(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error), It.IsAny<CancellationToken>()), Times.Once);

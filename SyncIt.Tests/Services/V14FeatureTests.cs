@@ -479,6 +479,32 @@ public sealed class V14FeatureTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task RevertedMove_StopsBlockingOriginalEvenWithSameRevision(bool inPage)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var file = new DriveFile { Id = "id", Name = "old.txt", HeadRevisionId = "one", MimeType = "text/plain" };
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = file.Name, DriveFileId = file.Id, DriveRevisionId = "one" });
+        await h.Store.DeferDownloadAsync(h.Pair.Id, new("id", "new.txt", NewDestination: true), default);
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        File.WriteAllText(Path.Combine(root.Path, "new.txt"), "mine");
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(file.Name);
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        IReadOnlyList<Change> page = inPage ? [new Change { File = file, FileId = "id" }] : [];
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>())).ReturnsAsync((page, "after"));
+        await h.Engine.TriggerSyncAsync(default);
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        File.ReadAllText(Path.Combine(root.Path, "new.txt")).Should().Be("mine");
+        await h.Store.DeferDownloadAsync(h.Pair.Id, new("id", "third.txt", NewDestination: true), default);
+        await h.Store.ClearDestinationAsync(h.Pair.Id, "id", "new.txt", default);
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().ContainSingle(x => x.Path == "third.txt");
+        await h.Engine.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task LateDraft_PreventsWatcherUploadAfterInventory(bool duringTransfer)
     {
         using var root = new TempDirectory();

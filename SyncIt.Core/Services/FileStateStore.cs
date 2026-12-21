@@ -307,6 +307,17 @@ public sealed class FileStateStore : IFileStateStore
         return pending;
     }
 
+    public async Task ClearDestinationAsync(string pairId, string driveId, string heldPath, CancellationToken ct)
+    {
+        await using var conn = await OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM deferred_downloads WHERE pair=@p AND drive_id=@id AND path=@path AND new_destination=1";
+        cmd.Parameters.AddWithValue("@p", pairId);
+        cmd.Parameters.AddWithValue("@id", driveId);
+        cmd.Parameters.AddWithValue("@path", heldPath);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     public async Task ForgetDownloadAsync(string pairId, string driveId, CancellationToken ct)
     {
         await using var conn = await OpenAsync(ct);

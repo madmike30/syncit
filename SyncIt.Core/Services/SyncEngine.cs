@@ -689,6 +689,10 @@ public sealed partial class SyncEngine : ISyncEngine
 
                 if (!_globFilter.IsIncluded(relativePath, pair)) continue;
 
+                // A move can be undone without changing the Drive revision. Resolve
+                // only the observed hold, even when the change is an upload echo.
+                var held = deferred.FirstOrDefault(x => x.NewDestination && x.DriveId == change.FileId);
+                if (held != null) await ReleaseRevertedMoveAsync(pair, held, relativePath, ct);
                 await HandleRemoteChangeAsync(change.File, relativePath, pair, ct);
             }
 
@@ -1677,6 +1681,15 @@ public sealed partial class SyncEngine : ISyncEngine
         finally { _transferSlim.Release(); }
     }
 
+    private async Task<bool> ReleaseRevertedMoveAsync(SyncPair pair, DeferredDownload held, string livePath, CancellationToken ct)
+    {
+        if (PathKey.Comparer.Equals(held.Path, livePath) ||
+            await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, livePath) is not { IsDeleted: false } original ||
+            original.DriveFileId != held.DriveId) return false;
+        await _stateStore.ClearDestinationAsync(pair.Id, held.DriveId, held.Path, ct);
+        return true;
+    }
+
     // Retry an earlier page independently of the changes cursor. Never replay a
     // stored Drive payload, treat a missing local file as consent, or upload on
     // an ordinary retry. Revalidate the live pair, identity, path and revision.
@@ -1693,12 +1706,20 @@ public sealed partial class SyncEngine : ISyncEngine
                 if (!_globFilter.IsIncluded(item.Path, pair)) continue;
                 if (item.NewDestination)
                 {
-                    if (Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, item.Path))) continue;
                     var incoming = await _driveService.GetFileAsync(item.DriveId, ct);
                     if (incoming is null || incoming.Trashed == true || incoming.Id != item.DriveId) continue;
                     var name = await _driveService.GetRelativePathAsync(item.DriveId, pair.RemoteFolderId, ct);
-                    if (name is null || GetRemoteSyncRelativePath(incoming, name) != item.Path) continue;
-                    await HandleRemoteChangeAsync(incoming, item.Path, pair, ct);
+                    if (name is null) continue;
+                    var destination = GetRemoteSyncRelativePath(incoming, name);
+                    if (!_globFilter.IsIncluded(destination, pair)) continue;
+                    if (destination != item.Path)
+                    {
+                        if (await ReleaseRevertedMoveAsync(pair, item, destination, ct))
+                            await HandleRemoteChangeAsync(incoming, destination, pair, ct);
+                        continue;
+                    }
+                    if (Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, item.Path))) continue;
+                    await HandleRemoteChangeAsync(incoming, destination, pair, ct);
                     continue;
                 }
                 var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, item.Path);
@@ -1849,6 +1870,7 @@ public sealed partial class SyncEngine : ISyncEngine
             var isExport = !string.IsNullOrEmpty(exportMime);
             var legacy = previous?.LocalIdentity == FileRecord.LegacyIdentity;
             var expectedIdentity = legacy ? VerifiedFileMove.ReadIdentity(outputPath) : previous?.LocalIdentity;
+            Func<Task>? finalizeBackup = null;
             async Task PreservePreviousAsync()
             {
                 if (previous is not { IsDeleted: false, ContentHash.Length: > 0, LocalIdentity: not null } ||
@@ -1875,12 +1897,26 @@ public sealed partial class SyncEngine : ISyncEngine
                 var archived = await trash.MoveVerifiedAsync(pair.Id, outputPath, relativePath,
                     conflictLocal?.ContentHash ?? previous.ContentHash,
                     move => _atomicWriter.CommitMove(outputPath, null, move), ct, expectedIdentity,
-                    requireMainStreamOnly: true, keepIndefinitely: legacy);
+                    requireMainStreamOnly: true, keepIndefinitely: true);
                 if (archived is null) throw new DownloadCollisionException();
-                if (legacy)
-                    LogActivity(ActivityType.Info, relativePath, details: $"Pre-upgrade copy kept outside automatic cleanup: {archived}");
+                // A failed publish or interrupted state commit must never start
+                // retention on the only copy of an edit.
+                if (legacy || conflictLocal != null)
+                    LogActivity(ActivityType.Info, relativePath, details: $"Original kept outside automatic cleanup: {archived}");
                 else
-                    ExportedFiles.ClearReadOnly(archived);
+                    finalizeBackup = async () =>
+                    {
+                        try
+                        {
+                            var saved = await trash.MoveVerifiedAsync(pair.Id, archived, relativePath,
+                                previous.ContentHash, move => move(), ct, expectedIdentity, requireMainStreamOnly: true);
+                            if (saved != null) ExportedFiles.ClearReadOnly(saved);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            _logger.LogWarning(ex, "Could not move protected backup to regular trash for {Path}", relativePath);
+                        }
+                    };
             }
 
             Func<Task>? beforeCreate = previous is null ? null : PreservePreviousAsync;
@@ -1925,6 +1961,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 DriveFileId  = string.IsNullOrEmpty(exportMime) ? null : file.Id,
                 ContentHash  = expectedMd5,
             });
+            if (finalizeBackup != null) await finalizeBackup();
 
             TransferTracker.Complete(pair.Id, relativePath);
             await SetOverlayAsync(relativePath, OverlaySyncState.Synced, ct);

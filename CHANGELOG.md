@@ -2,6 +2,8 @@
 
 ## 1.5.0 - Release candidate
 - Reject occupied Drive move destinations even when bytes match. Content-only adoption avoids duplicate transfers without granting local replacement or trash rights.
+- Protect originals through refresh publication and state commit. Keep conflicting edits outside automatic cleanup.
+- Release a stale destination hold when Drive confirms a return to the original tracked path, including unchanged revisions.
 - Detect incoming Drive moves before the next poll by comparing the discovered ID to its previous path, even when bytes match.
 - Commit transfer history and retry completion in a single SQLite transaction.
 - Keep occupied destinations and guarded Prefer Remote retries independent of the Drive cursor. Recover interrupted moves only by matching file identity and bytes.
