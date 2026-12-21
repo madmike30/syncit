@@ -12,9 +12,9 @@ internal sealed class DeletionWarningForm : Form
     private readonly HashSet<DeletionRecord> _selected = new();
     internal DeletionRecord[] Selection => _selected.ToArray();
 
-    internal DeletionWarningForm(string account, IReadOnlyList<DeletionRecord> records)
+    internal DeletionWarningForm(string account, IReadOnlyList<DeletionRecord> records, bool recoveryOnly)
     {
-        Text = "SyncIt — Safety review";
+        Text = recoveryOnly ? "SyncIt — Recovery only • Check the empty folder and restart after recovery" : "SyncIt — Safety review";
         ClientSize = new Size(800, 540);
         MinimumSize = new Size(760, 500);
         StartPosition = FormStartPosition.CenterScreen;
@@ -90,7 +90,8 @@ internal sealed class DeletionWarningForm : Form
         {
             var selected = _selected;
             select.Enabled = tabs.SelectedIndex == 1;
-            keep.Enabled = trash.Enabled = select.Enabled && selected.Count > 0;
+            keep.Enabled = select.Enabled && selected.Count > 0;
+            trash.Enabled = keep.Enabled && !recoveryOnly;
             restore.Enabled = keep.Enabled && selected.All(r => r.Side == SyncSide.Remote && r.TriggerReason != "FolderDeletedLocally");
             trash.Text = $"Review deletion ({selected.Count:N0})";
         }

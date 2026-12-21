@@ -80,7 +80,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private bool IsHeld()
     {
-        if (_deletionCoordinator.FrozenCount > 0) return true;
+        if (RecoveryOnly || _deletionCoordinator.FrozenCount > 0) return true;
         if (Volatile.Read(ref _paused) == 1) return true;
         if (_localRootMissing) return true;
         if (!RemovableDrives.IsAvailable(_pair, Volumes))
@@ -185,7 +185,11 @@ public sealed partial class SyncEngine : ISyncEngine
         var check = await _safetyValidator.CheckLocalFolderAsync(pair, ct);
         if (!check.IsOk)
         {
+            RecoveryOnly = true;
+            _lastError = check.ErrorMessage;
             SetState(SyncState.SafetyHalt, check.ErrorMessage);
+            if (check.EmptyRoot)
+                await ReconcileLocalChangesAsync(pair, ct, reviewOnly: true);
             _logger.LogError("Startup check failed for pair {Id}: {Msg}", pair.Id, check.ErrorMessage);
             return;
         }
@@ -320,7 +324,7 @@ public sealed partial class SyncEngine : ISyncEngine
     }
 
     public void Pause()  { Interlocked.Exchange(ref _paused, 1); SetState(SyncState.Paused); }
-    public void Resume() { Interlocked.Exchange(ref _paused, 0); SetState(SyncState.Idle); }
+    public void Resume() { if (!RecoveryOnly) { Interlocked.Exchange(ref _paused, 0); SetState(SyncState.Idle); } }
 
     public async Task TriggerSyncAsync(CancellationToken ct)
     {
@@ -329,6 +333,15 @@ public sealed partial class SyncEngine : ISyncEngine
 
     /// <summary>ID of the pair this engine syncs.</summary>
     public string PairId => _pair.Id;
+
+    // Partial config reloads can replace the settings object while retaining this engine.
+    public void ApplyCloudExclusions(SyncPair saved)
+    {
+        if (saved.Id != PairId) throw new InvalidOperationException("Different sync pair.");
+        _pair.CloudOnlyPaths = saved.CloudOnlyPaths;
+    }
+
+    public bool RecoveryOnly { get; private set; }
 
     public SyncPairStatus GetStatus() => new()
     {
@@ -812,7 +825,7 @@ public sealed partial class SyncEngine : ISyncEngine
     /// Compares baseline records against actual filesystem state and enqueues
     /// synthetic events for any discrepancies.
     /// </summary>
-    private async Task<List<(string absPath, string rel)>> ReconcileLocalChangesAsync(SyncPair pair, CancellationToken ct)
+    private async Task<List<(string absPath, string rel)>> ReconcileLocalChangesAsync(SyncPair pair, CancellationToken ct, bool reviewOnly = false)
     {
         _logger.LogInformation("Reconciling local changes for pair '{Id}'...", pair.Id);
         int deleted = 0, modified = 0;
@@ -850,6 +863,7 @@ public sealed partial class SyncEngine : ISyncEngine
             else
             {
                 // File exists — check if modified since baseline
+                if (reviewOnly) continue;
                 var detectResult = FastChangeDetector.CheckLocalFile(absPath, rec);
                 if (detectResult == ChangeResult.NeedsHash)
                 {
@@ -869,6 +883,7 @@ public sealed partial class SyncEngine : ISyncEngine
             await _deletionCoordinator.SubmitAsync(pair, missing, ct);
         else
             await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
+        if (reviewOnly) return [];
         // Keep the inventory intact across a hold so new files still get a remote comparison.
         // 2. Check for new local files not in baseline.
         // Instead of blindly uploading, run through initial-sync logic (check Drive first)
@@ -1201,7 +1216,8 @@ public sealed partial class SyncEngine : ISyncEngine
             DriveFileId   = baseline.DriveFileId,
             SizeBytes     = baseline.SizeBytes,
             ModifiedUtc   = baseline.ModifiedUtc,
-            TriggerReason = "DeletedLocally",
+            TriggerReason = baseline.MimeType == "application/vnd.google-apps.folder"
+                ? "FolderDeletedLocally" : "DeletedLocally",
         };
 
         await _deletionCoordinator.SubmitAsync(pair, new[] { deletion }, ct);

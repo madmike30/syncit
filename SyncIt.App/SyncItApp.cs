@@ -1704,7 +1704,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 if (engine is null || coordinator is null || pair is null) return;
                 var ct = _engineCts.Token;
                 _notifyIcon.Icon = _iconManager.WarningIcon;
-                using var form = new DeletionWarningForm(PairAccountLabel(pairId) ?? pairId, records);
+                using var form = new DeletionWarningForm(PairAccountLabel(pairId) ?? pairId, records, engine.RecoveryOnly);
                 form.ShowDialog();
                 var selected = form.Selection;
                 if (form.Decision == ReviewAction.Hold || selected.Length == 0) return;
@@ -1717,6 +1717,7 @@ public sealed partial class SyncItApp : ApplicationContext
                         .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
                     try { await SaveConfigQuietlyAsync(ct); }
                     catch { pair.CloudOnlyPaths = before; throw; }
+                    engine.ApplyCloudExclusions(pair);
                 }
                 if (form.Decision == ReviewAction.Restore)
                 {

@@ -132,7 +132,7 @@ public sealed class DeletionSafetyValidator
 
             return StartupCheckResult.Fail(
                 $"Local folder '{pair.LocalPath}' is empty but {baselineCount} files were expected. " +
-                "Check your sync pair configuration before proceeding.");
+                "Check the folder and restart after recovery.", emptyRoot: true);
         }
 
         return StartupCheckResult.Ok();
@@ -154,9 +154,10 @@ public class ValidationResult
 
 public class StartupCheckResult
 {
+    public bool EmptyRoot { get; private init; }
     public bool   IsOk          { get; private init; }
     public string? ErrorMessage  { get; private init; }
 
     public static StartupCheckResult Ok()                   => new() { IsOk = true };
-    public static StartupCheckResult Fail(string message)  => new() { IsOk = false, ErrorMessage = message };
+    public static StartupCheckResult Fail(string message, bool emptyRoot = false) => new() { IsOk = false, ErrorMessage = message, EmptyRoot = emptyRoot };
 }
