@@ -1120,6 +1120,18 @@ public sealed partial class SyncEngine : ISyncEngine
         if (ev.Kind == ChangeKind.Renamed && ev.OldRelativePath is not null
             && await _stateStore.GetRecordAsync(pair.Id, SyncSide.Remote, ev.OldRelativePath) is { DriveFileId: not null } movedBaseline)
         {
+            var source = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, ev.OldRelativePath);
+            if (movedBaseline.IsDeleted || ExportedFiles.IsExportOf(movedBaseline) ||
+                source is not { IsDeleted: false, LocalIdentity: not null } ||
+                source.LocalIdentity == FileRecord.LegacyIdentity ||
+                source.LocalIdentity != VerifiedFileMove.ReadIdentity(absolutePath) ||
+                (baseline != null && baseline.DriveFileId != movedBaseline.DriveFileId))
+            {
+                await ReportCollisionAsync(pair, ev.RelativePath,
+                    "Local rename could not be verified. Drive was not changed. Review both names in Drive.");
+                return;
+            }
+
             // Rename/move the Drive file in place: no re-upload, keeps its ID, history and sharing.
             // Also covers case-only renames ("report.pdf" -> "Report.pdf").
             var newName   = Path.GetFileName(ev.RelativePath);
@@ -1306,6 +1318,13 @@ public sealed partial class SyncEngine : ISyncEngine
         if (GoogleDocExportMap.IsGoogleDoc(file.MimeType) && Path.Exists(localAbsPath) &&
             !await IsUnchangedExportAsync(pair, relativePath, localAbsPath, file.Id, ct))
         {
+            if (pair.ExportGoogleDocs && file.Id != null &&
+                await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id) is { IsDeleted: false } trackedExport &&
+                PathKey.Comparer.Equals(trackedExport.RelativePath, relativePath) &&
+                await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, trackedExport.RelativePath) is
+                    { IsDeleted: false, LocalIdentity: not null, ContentHash: not null } exported &&
+                exported.DriveFileId == file.Id && exported.LocalIdentity != FileRecord.LegacyIdentity)
+                await _stateStore.DeferDownloadAsync(pair.Id, new(file.Id, trackedExport.RelativePath), ct);
             await ReportOccupiedExportAsync(pair, relativePath);
             return;
         }
@@ -1318,6 +1337,17 @@ public sealed partial class SyncEngine : ISyncEngine
         {
             var oldAbs = PathHelper.ToAbsolute(pair.LocalPath, byId.RelativePath);
             var oldLocal = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, byId.RelativePath);
+            // Legacy history cannot authorize a rename. Refresh changed binary content
+            // under the original spelling, preserving the old bytes in Protected.
+            // Only the newly published file has an identity eligible for a rename.
+            if (oldLocal?.LocalIdentity == FileRecord.LegacyIdentity && IOFile.Exists(oldAbs) &&
+                file.Md5Checksum is { Length: > 0 } updatedHash &&
+                !string.Equals(updatedHash, byId.ContentHash, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!await DownloadRemoteFileAsync(file, byId.RelativePath, pair, ct)) return;
+                oldLocal = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, byId.RelativePath);
+                byId = BuildRemoteRecord(pair.Id, byId.RelativePath, file);
+            }
             if (IOFile.Exists(oldAbs) &&
                 (oldLocal is not { IsDeleted: false, LocalIdentity: not null, ContentHash: not null } ||
                  await VerifiedFileMove.TryMoveAsync(oldAbs, () => localAbsPath, oldLocal.ContentHash,

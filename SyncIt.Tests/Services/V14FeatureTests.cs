@@ -570,6 +570,57 @@ public sealed class V14FeatureTests
             It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("legacy")]
+    [InlineData("different")]
+    public async Task UnverifiedRename_LeavesDriveUntouched(string? identity)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        var path = Path.Combine(root.Path, "new.txt");
+        File.WriteAllText(path, "same");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "old.txt", DriveFileId = "id" });
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local,
+            RelativePath = "old.txt", LocalIdentity = identity, ContentHash = await HashHelper.ComputeMd5Async(path) });
+        await Invoke(h.Engine, "HandleLocalChangeAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Renamed,
+            RelativePath = "new.txt", OldRelativePath = "old.txt" }, h.Pair, CancellationToken.None);
+        h.Drive.Invocations.Should().BeEmpty();
+        await h.Engine.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task TrackedExport_RetriesAfterOriginalBytesReturn()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path, p => p.ExportGoogleDocs = true);
+        const string name = "Notes.docx";
+        var path = Path.Combine(root.Path, name);
+        File.WriteAllText(path, "old");
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Local,
+            DriveFileId = "id", ContentHash = await HashHelper.ComputeMd5Async(path), LocalIdentity = VerifiedFileMove.ReadIdentity(path) });
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, RelativePath = name, Side = SyncSide.Remote,
+            DriveFileId = "id", DriveRevisionId = "one" });
+        var file = new DriveFile { Id = "id", Name = "Notes", MimeType = "application/vnd.google-apps.document", HeadRevisionId = "two" };
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync("Notes");
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        h.Drive.Setup(d => d.ExportGoogleDocAsync("id", It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, Stream, CancellationToken>((_, _, stream, _) => stream.Write("new"u8))
+            .Returns(Task.CompletedTask);
+        File.WriteAllText(path, "draft");
+        await Invoke(h.Engine, "HandleRemoteChangeAsync", file, name, h.Pair, CancellationToken.None);
+        var pending = await h.Store.DeferredDownloadsAsync(h.Pair.Id, default);
+        pending.Should().ContainSingle();
+        File.ReadAllText(path).Should().Be("draft");
+        File.WriteAllText(path, "old");
+        await Invoke(h.Engine, "RetryDeferredAsync", h.Pair, pending, Array.Empty<Change>(), CancellationToken.None);
+        File.ReadAllText(path).Should().Be("new");
+        (await h.Store.DeferredDownloadsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task RenamingOutOfExclusion_NeverMovesCloudSource()
     {
