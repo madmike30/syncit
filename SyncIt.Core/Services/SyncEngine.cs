@@ -666,15 +666,18 @@ public sealed partial class SyncEngine : ISyncEngine
 
                 if (change.Kind == ChangeKind.Deleted)
                 {
+                    _keptNameCollisions.TryRemove(change.RelativePath, out _);
                     await HandleLocalDeleteAsync(change, pair, ct);
                 }
                 else
                 {
+                    if (change.OldRelativePath is { } oldPath) _keptNameCollisions.TryRemove(oldPath, out _);
                     await HandleLocalChangeAsync(change, pair, ct);
                 }
 
                 // Clear from retry tracker on success
-                _retryTracker?.MarkSuccess(change);
+                if (!_keptNameCollisions.ContainsKey(change.RelativePath))
+                    _retryTracker?.MarkSuccess(change);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -777,7 +780,18 @@ public sealed partial class SyncEngine : ISyncEngine
                     _metrics.EndCycle();
                     return false;
                 }
-                if (pair.KeepsDriveItem(change.FileId)) continue;
+                if (pair.KeepsDriveItem(change.FileId))
+                {
+                    foreach (var (path, id) in _keptNameCollisions)
+                    {
+                        if (id == change.FileId && _globFilter.IsIncluded(path, pair))
+                            _changeQueue.Enqueue(new ChangeEvent
+                            {
+                                SyncPairId = pair.Id, Side = SyncSide.Local, RelativePath = path, Kind = ChangeKind.Created
+                            });
+                    }
+                    continue;
+                }
                 // Handle deletions: file trashed on Drive, permanently deleted, or removed from our view
                 if (change.File is null || change.File.Trashed == true || change.Removed == true)
                 {
@@ -1077,7 +1091,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 {
                     var rel = TryMakeRelative(pair.LocalPath, absPath);
                     if (rel is not null && _globFilter.IsIncluded(rel, pair))
-                        overlayItems.Add((absPath, OverlaySyncState.Synced));
+                        overlayItems.Add((absPath, _keptNameCollisions.ContainsKey(rel) ? OverlaySyncState.Error : OverlaySyncState.Synced));
                 }
                 if (overlayItems.Count > 0)
                     await _overlayStore.SetBatchAsync(overlayItems, ct);
@@ -1815,10 +1829,20 @@ public sealed partial class SyncEngine : ISyncEngine
 
     // The local draft and incoming Drive item have no common history. A watcher
     // event or rescan must not turn a name match into permission to update either.
+    // A kept ID can still occupy a new local file's name. Retry when Drive reports a change to that ID.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _keptNameCollisions = new(PathKey.Comparer);
+
     private async Task<bool> IsBlockedMoveAsync(SyncPair pair, string path, string? driveId, CancellationToken ct,
         bool resolvingCopy = false)
     {
-        if (pair.KeepsDriveItem(driveId)) return true;
+        if (pair.KeepsDriveItem(driveId))
+        {
+            _keptNameCollisions[path] = driveId!;
+            await ReportCollisionAsync(pair, path,
+                "Upload paused. A cloud-only file uses this name. Rename the local file or move the cloud-only file in Drive to retry.");
+            await SetOverlayAsync(path, OverlaySyncState.Error, ct);
+            return true;
+        }
         var publishing = await _stateStore.PendingPublicationsAsync(pair.Id, ct);
         if (publishing?.Any(p => PathKey.Comparer.Equals(p.Local.RelativePath, path) ||
             (driveId != null && p.Remote.DriveFileId == driveId)) == true) return true;
@@ -1859,6 +1883,7 @@ public sealed partial class SyncEngine : ISyncEngine
         if (existingDriveFileId is null)
         {
             var existingRemote = await _driveService.FindFileAsync(parentId, fileName, ct);
+            if (!pair.KeepsDriveItem(existingRemote?.Id)) _keptNameCollisions.TryRemove(relativePath, out _);
             if (existingRemote?.Id is not null)
             {
                 if (await IsBlockedMoveAsync(pair, relativePath, existingRemote.Id, ct)) return false;

@@ -242,7 +242,7 @@ public sealed class V14FeatureTests
     // ── Engine behaviour ────────────────────────────────────────────────
     private sealed record H(SyncEngine Engine, Mock<IGoogleDriveService> Drive, IFileStateStore Store, Mock<IDeletionCoordinator> Del, SyncPair Pair, SyncConfig Config);
 
-    private static async Task<H> Engine(string root, Action<SyncPair>? setup = null, IGlobFilter? filter = null)
+    private static async Task<H> Engine(string root, Action<SyncPair>? setup = null, IGlobFilter? filter = null, IActivityLog? activity = null)
     {
         var pair = TestHelpers.CreateTestSyncPair();
         pair.LocalPath = root;
@@ -258,7 +258,7 @@ public sealed class V14FeatureTests
         var safety = new DeletionSafetyValidator(config, store, journal, NullLogger<DeletionSafetyValidator>.Instance);
         var engine = new SyncEngine(pair, config, drive.Object, store, new Mock<IConflictResolver>().Object, del.Object,
             filter ?? glob.Object, new ChangeQueue(), safety, new AtomicFileWriter(NullLogger<AtomicFileWriter>.Instance),
-            NullLogger<SyncEngine>.Instance);
+            NullLogger<SyncEngine>.Instance, activityLog: activity);
         return new H(engine, drive, store, del, pair, config);
     }
 
@@ -490,6 +490,45 @@ public sealed class V14FeatureTests
         held = false;
         (await DriveWriteGuard.RunAsync(() => held, Write)).Should().Be("sent");
         writes.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task KeptName_ReportsBlockedUploadAndRetriesWhenDriveReleasesName()
+    {
+        using var root = new TempDirectory();
+        var activity = new Mock<IActivityLog>();
+        var h = await Engine(root.Path, p => p.CloudOnlyDriveIds = ["kept"], activity: activity.Object);
+        var path = Path.Combine(root.Path, "new.txt");
+        File.WriteAllText(path, "unrelated");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        var kept = new DriveFile { Id = "kept", Name = "new.txt", MimeType = "text/plain" };
+        h.Drive.SetupSequence(d => d.FindFileAsync(h.Pair.RemoteFolderId, "new.txt", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(kept).ReturnsAsync((DriveFile?)null);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        var ev = new ChangeEvent { SyncPairId = h.Pair.Id, RelativePath = "new.txt", Kind = ChangeKind.Created };
+        await Invoke(h.Engine, "HandleLocalChangeAsync", ev, h.Pair, ct);
+        activity.Verify(a => a.RecordAsync(It.Is<ActivityRecord>(r => r.Type == ActivityType.Error &&
+            r.RelativePath == "new.txt" && r.Details!.Contains("cloud-only")), It.IsAny<CancellationToken>()), Times.Once);
+        h.Drive.Invocations.Should().NotContain(i => i.Method.Name == "UploadFileAsync" || i.Method.Name == "UpdateFileAsync");
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        kept.Name = "archive.txt";
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Change>)new[] { new Change { File = kept, FileId = "kept" } }, "after"));
+        h.Drive.Setup(d => d.UploadFileAsync(path, "new.txt", h.Pair.RemoteFolderId, It.IsAny<string>(),
+            It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DriveFile { Id = "fresh", Name = "new.txt", MimeType = "text/plain" });
+        await h.Engine.TriggerSyncAsync(ct);
+        var queue = (IChangeQueue)typeof(SyncEngine).GetField("_changeQueue", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(h.Engine)!;
+        await foreach (var retry in queue.ReadAllAsync(ct))
+        {
+            await Invoke(h.Engine, "HandleLocalChangeAsync", retry, h.Pair, ct);
+            break;
+        }
+        (await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Remote, "new.txt"))!.DriveFileId.Should().Be("fresh");
+        h.Pair.KeepsDriveItem("kept").Should().BeTrue();
+        File.ReadAllText(path).Should().Be("unrelated");
+        await h.Engine.DisposeAsync();
     }
 
     [Fact]

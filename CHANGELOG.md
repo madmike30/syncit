@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Report uploads blocked by an occupied cloud-only name and retry when that Drive item changes.
 - Use the verified case-rename path during inventory and rekey both SQLite rows together without losing file identity.
 - Intercept individual Google SDK write sends so internal retries also respect a pending safety review.
 - Recheck Drive trash or lost access after verifying local bytes, before committing the local trash move.
