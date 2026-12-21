@@ -1372,6 +1372,22 @@ public sealed partial class SyncEngine : ISyncEngine
     // Remote change handlers
     // -------------------------------------------------------------------------
 
+    private async Task<bool> HoldMissingTrackedAsync(DriveFile file, string path, SyncPair pair, CancellationToken ct)
+    {
+        if (file.Id is null || file.MimeType == "application/vnd.google-apps.folder" ||
+            Path.Exists(PathHelper.ToAbsolute(pair.LocalPath, path))) return false;
+        var tracked = await _stateStore.GetRecordByDriveFileIdAsync(pair.Id, SyncSide.Remote, file.Id);
+        if (tracked is not { IsDeleted: false } || !PathKey.Comparer.Equals(tracked.RelativePath, path) ||
+            await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, tracked.RelativePath) is not { IsDeleted: false })
+            return false;
+
+        // A poll or rescan can race ahead of the debounced watcher. Use the same
+        // review path, and leave the newest Drive version for an explicit Restore.
+        await HandleLocalDeleteAsync(new ChangeEvent { SyncPairId = pair.Id, Kind = ChangeKind.Deleted,
+            Side = SyncSide.Local, RelativePath = tracked.RelativePath }, pair, ct);
+        return true;
+    }
+
     private async Task HandleRemoteChangeAsync(
         Google.Apis.Drive.v3.Data.File file,
         string relativePath,
@@ -1381,6 +1397,7 @@ public sealed partial class SyncEngine : ISyncEngine
         if (!SyncModePolicy.AllowsDownload(pair)) return; // backup only: Drive changes never touch the PC
         var localAbsPath = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
 
+        if (await HoldMissingTrackedAsync(file, relativePath, pair, ct)) return;
         using var destinationParent = PinnedDirectory.Open(Path.GetDirectoryName(localAbsPath)!);
 
         // A pre-upgrade remote ID alone is not evidence that SyncIt wrote this file.
@@ -1837,6 +1854,7 @@ public sealed partial class SyncEngine : ISyncEngine
         var path = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
         if (!Path.Exists(path))
         {
+            if (await HoldMissingTrackedAsync(file, relativePath, pair, ct)) return;
             try
             {
                 await DownloadRemoteFileAsync(file, relativePath, pair, ct, restore: true);
@@ -1985,6 +2003,8 @@ public sealed partial class SyncEngine : ISyncEngine
         try
         {
             var totalBytes = file.Size ?? 0;
+            if (!restore && !conflictCopy && await HoldMissingTrackedAsync(file, relativePath, pair, ct))
+                return false;
             var progress = TransferTracker.Start(pair.Id, relativePath, TransferDirection.Download, totalBytes);
             await SetOverlayAsync(relativePath, OverlaySyncState.Syncing, ct);
             string? writtenIdentity;
@@ -1992,7 +2012,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
             // Capture the synchronized version before any network wait. Never give a
             // concurrent save to the transfer merely because it now occupies this path.
-            previous = !restore && !conflictCopy && Path.Exists(outputPath)
+            previous = !restore && !conflictCopy
                 ? await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, relativePath) : null;
             var isExport = !string.IsNullOrEmpty(exportMime);
             var legacy = previous?.LocalIdentity == FileRecord.LegacyIdentity;

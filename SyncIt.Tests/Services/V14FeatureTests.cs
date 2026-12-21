@@ -296,6 +296,28 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(false, "file.txt")]
+    [InlineData(true, "file.txt")]
+    [InlineData(false, "File.txt")]
+    public async Task MissingTrackedFile_RequiresReviewWhenDriveArrivesBeforeWatcher(bool rescan, string name)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        foreach (var side in new[] { SyncSide.Remote, SyncSide.Local })
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                RelativePath = "file.txt", DriveFileId = "id", DriveRevisionId = "old" });
+        var file = new DriveFile { Id = "id", Name = name, MimeType = "text/plain", HeadRevisionId = "new" };
+        await Invoke(h.Engine, rescan ? "DownloadNewRemoteItemAsync" : "HandleRemoteChangeAsync", file, name,
+            h.Pair, CancellationToken.None);
+        h.Del.Verify(d => d.SubmitAsync(h.Pair, It.Is<IReadOnlyList<DeletionRecord>>(items =>
+            items.Count == 1 && items[0].Side == SyncSide.Remote && items[0].DriveFileId == "id"),
+            It.IsAny<CancellationToken>()), Times.Once);
+        File.Exists(Path.Combine(root.Path, name)).Should().BeFalse();
+        h.Drive.VerifyNoOtherCalls();
+        await h.Engine.DisposeAsync();
+    }
+
     [Fact]
     public async Task OverlappingSyncNow_WaitsForPriorCheckpointAndHonorsCancellation()
     {
