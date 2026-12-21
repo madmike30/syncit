@@ -245,8 +245,11 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         (await _journal.CountPendingAsync(_pair.Id)).Should().Be(0);
     }
 
-    [Fact]
-    public async Task RemovedFromDriveView_MustBeReviewedBeforeLocalTrash()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RemovedFromDriveView_MustBeReviewedBeforeLocalTrash(bool timestampChanged, bool contentChanged)
     {
         Directory.CreateDirectory(_pair.LocalPath);
         var name = Guid.NewGuid().ToString() + ".txt";
@@ -266,8 +269,11 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         await _coordinator.ExecuteApprovedAsync(_pair);
         File.Exists(path).Should().BeTrue();
         await _coordinator.ResolveAsync(_pair.Id, [item.Id], true);
+        if (contentChanged) await File.WriteAllTextAsync(path, "changed");
+        if (timestampChanged) File.SetLastWriteTimeUtc(path, local.ModifiedUtc.AddMinutes(2));
         await _coordinator.ExecuteApprovedAsync(_pair);
-        File.Exists(path).Should().BeFalse();
+        File.Exists(path).Should().Be(contentChanged);
+        if (contentChanged) File.ReadAllText(path).Should().Be("changed");
     }
 
     [Fact]

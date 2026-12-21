@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Verify content before local trash even if timestamps changed. Keep edited files.
 - Allow recovery while an empty root remains halted. Apply exclusions to retained engines and recognize tracked folder deletes.
 - Preserve new local files during remote-only downloads. Keep watcher events visible on failed restores and process approved children before their parent.
 - Allow parent folders created by an earlier child restore. Clear each verified restore from the review queue even if a later file fails.

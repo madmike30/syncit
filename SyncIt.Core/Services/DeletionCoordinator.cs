@@ -197,9 +197,11 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         var baseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, del.RelativePath);
         if (baseline is null || baseline.IsDeleted) return false;
         var path = PathHelper.ToAbsolute(pair.LocalPath, del.RelativePath);
-        return FastChangeDetector.CheckLocalFile(path, baseline) == ChangeResult.Unchanged &&
-            (baseline.ContentHash is null ||
-             string.Equals(await HashHelper.ComputeMd5Async(path, ct), baseline.ContentHash, StringComparison.OrdinalIgnoreCase));
+        var change = FastChangeDetector.CheckLocalFile(path, baseline);
+        if (change is not (ChangeResult.Unchanged or ChangeResult.NeedsHash)) return false;
+        if (string.IsNullOrEmpty(baseline.ContentHash)) return change == ChangeResult.Unchanged;
+        var hash = await HashHelper.ComputeMd5Async(path, ct);
+        return string.Equals(hash, baseline.ContentHash, StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<bool> StillMissingAsync(DeletionRecord del, SyncPair pair, CancellationToken ct)
