@@ -41,6 +41,11 @@ public sealed class SyncConfigFile(string path)
         }
     }
 
+    private static bool SameScope(SyncPair saved, SyncPair pair) =>
+        saved.AccountId == pair.AccountId && saved.SharedDriveId == pair.SharedDriveId &&
+        saved.RemoteFolderId == pair.RemoteFolderId &&
+        string.Equals(saved.LocalPath, pair.LocalPath, StringComparison.OrdinalIgnoreCase);
+
     public void Keep(SyncConfig current, SyncPair pair, IEnumerable<string> paths, CancellationToken ct)
     {
         lock (_gate)
@@ -48,9 +53,7 @@ public sealed class SyncConfigFile(string path)
             ct.ThrowIfCancellationRequested();
             var latest = Read();
             var saved = latest.SyncPairs.SingleOrDefault(p => p.Id == pair.Id);
-            if (saved is null || saved.AccountId != pair.AccountId || saved.SharedDriveId != pair.SharedDriveId ||
-                saved.RemoteFolderId != pair.RemoteFolderId ||
-                !string.Equals(saved.LocalPath, pair.LocalPath, StringComparison.OrdinalIgnoreCase))
+            if (saved is null || !SameScope(saved, pair))
                 throw new InvalidOperationException("The sync folder changed. Review it again.");
 
             saved.CloudOnlyPaths = saved.CloudOnlyPaths.Concat(paths.Select(x => x.Replace('\\', '/')))
@@ -74,7 +77,8 @@ public sealed class SyncConfigFile(string path)
                 foreach (var pair in config.SyncPairs)
                 {
                     var saved = latest.SyncPairs.SingleOrDefault(p => p.Id == pair.Id);
-                    if (saved is not null) pair.CloudOnlyPaths = saved.CloudOnlyPaths;
+                    if (saved is not null)
+                        pair.CloudOnlyPaths = SameScope(saved, pair) ? saved.CloudOnlyPaths : [];
                 }
             }
             var snapshot = Publish(config, ct);

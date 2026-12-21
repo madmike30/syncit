@@ -504,6 +504,8 @@ public sealed class V14FeatureTests
         disk.SyncPairs[1].CloudOnlyPaths.Should().Equal("b.txt");
         stale.SyncPairs[0].RemoteFolderId = "changed";
         settings.Save(stale);
+        settings.Load().SyncPairs[0].CloudOnlyPaths.Should().BeEmpty();
+        settings.Load().SyncPairs[1].CloudOnlyPaths.Should().Equal("b.txt");
         Assert.Throws<InvalidOperationException>(() =>
             settings.Keep(current, current.SyncPairs[0], ["wrong.txt"], CancellationToken.None));
         current.SyncPairs[0].CloudOnlyPaths.Should().Equal("a.txt");

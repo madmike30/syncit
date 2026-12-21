@@ -1363,6 +1363,21 @@ public sealed partial class SyncEngine : ISyncEngine
 
             if (Path.Exists(localAbsPath))
             {
+                // Workspace exports have no comparable Drive hash. Never adopt an unrelated
+                // local file. Persist a remedy before consuming this change and its siblings.
+                if (GoogleDocExportMap.TryGetExport(file.MimeType, pair, out _, out _))
+                {
+                    if (!pair.ExportGoogleDocs) return;
+                    const string message = "Export skipped because the local path exists. Rename the document in Drive to a unique name to retry.";
+                    _logger.LogWarning("{Path}: {Reason}", relativePath, message);
+                    if (_activityLog is not null)
+                        await _activityLog.RecordAsync(new ActivityRecord
+                        {
+                            SyncPairId = pair.Id, Type = ActivityType.Error,
+                            RelativePath = relativePath, Details = message
+                        });
+                    return;
+                }
                 if (!IOFile.Exists(localAbsPath) || string.IsNullOrEmpty(file.Md5Checksum) ||
                     !string.Equals(await HashHelper.ComputeMd5Async(localAbsPath, ct), file.Md5Checksum,
                         StringComparison.OrdinalIgnoreCase))

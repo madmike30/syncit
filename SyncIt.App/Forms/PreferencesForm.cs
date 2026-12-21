@@ -30,12 +30,12 @@ public sealed class PreferencesForm : Form
         BuildUI();
     }
 
-    private void LoadConfig() => _config = SyncItApp.SettingsFile.Load();
+    private void LoadConfig() => _config = AppSettings.File.Load();
 
     private void SaveConfig()
     {
         // A safety review can finish while this dialog is open. Edit only these fields.
-        SyncItApp.SettingsFile.Update(latest =>
+        AppSettings.File.Update(latest =>
         {
             latest.PollIntervalSeconds     = (int)_pollInterval.Value;
             latest.MaxDeletionsPerCycle     = (int)_maxDeletions.Value;

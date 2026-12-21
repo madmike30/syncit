@@ -272,6 +272,35 @@ public sealed class SyncEngineTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task OccupiedGoogleExport_PreservesLocalAndContinuesPage()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        var path = Path.Combine(root.Path, "report.docx");
+        await File.WriteAllTextAsync(path, "mine");
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("old");
+        _mockGlobFilter.Setup(f => f.IsIncluded(It.IsAny<string>(), _pair)).Returns(true);
+        var changes = new[] { "report", "later" }.Select(id =>
+            new Google.Apis.Drive.v3.Data.Change
+            {
+                FileId = id, File = new Google.Apis.Drive.v3.Data.File
+                {
+                    Id = id, Name = id, MimeType = "application/vnd.google-apps." + (id == "report" ? "document" : "folder")
+                }
+            }).ToArray();
+        foreach (var c in changes)
+            _mockDrive.Setup(d => d.GetRelativePathAsync(c.FileId!, _pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(c.FileId);
+        _mockDrive.Setup(d => d.ListChangesAsync("old", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Google.Apis.Drive.v3.Data.Change>)changes, "new"));
+        await _engine.TriggerSyncAsync(CancellationToken.None);
+        File.ReadAllText(path).Should().Be("mine");
+        _mockStateStore.Verify(s => s.UpsertRecordAsync(It.Is<FileRecord>(r => r.RelativePath == "report.docx")), Times.Never);
+        Directory.Exists(Path.Combine(root.Path, "later")).Should().BeTrue();
+        _mockStateStore.Verify(s => s.SavePageTokenAsync(_pair.Id, "new"), Times.Once);
+    }
+
+    [Fact]
     public async Task MultipleDriveRemovals_AreJournaledTogetherBeforeCheckpoint()
     {
         using var root = new TempDirectory();

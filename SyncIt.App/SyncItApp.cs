@@ -13,6 +13,12 @@ using Google.Apis.Auth.OAuth2;
 
 namespace SyncIt.App;
 
+internal static class AppSettings
+{
+    internal static readonly string FilePath = PathHelper.Expand(@"%APPDATA%\SyncIt\syncit.json");
+    internal static readonly SyncConfigFile File = new(FilePath);
+}
+
 /// <summary>
 /// Unified single-process SyncIt application — runs like OneDrive / Google Drive.
 /// Sync engines run on background threads, tray icon on the WinForms UI thread,
@@ -21,10 +27,8 @@ namespace SyncIt.App;
 [SupportedOSPlatform("windows10.0.19041.0")]
 public sealed partial class SyncItApp : ApplicationContext
 {
-    internal static readonly string ConfigPath =
-        PathHelper.Expand(@"%APPDATA%\SyncIt\syncit.json");
-
-    internal static readonly SyncConfigFile SettingsFile = new(ConfigPath);
+    internal static readonly string ConfigPath = AppSettings.FilePath;
+    internal static readonly SyncConfigFile SettingsFile = AppSettings.File;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
