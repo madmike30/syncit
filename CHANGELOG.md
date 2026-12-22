@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Commit changed remote resets together before adopting settings, so failed reloads retry against the last applied scope.
 - Apply settings while an editor still holds a shared write handle and retry failed reloads without requiring another edit.
 - Serialize complete settings reloads, reread the latest exclusions and check the original journal scope before applying a review.
 - Bind queued reviews to their original engine and validate the complete frozen selection before saving exclusions.

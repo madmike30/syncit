@@ -417,13 +417,22 @@ public sealed class FileStateStore : IFileStateStore
         return Convert.ToInt32(result);
     }
 
-    public async Task DeletePairAsync(string syncPairId)
+    public Task DeletePairAsync(string syncPairId) => DeletePairsAsync([syncPairId], default);
+
+    public async Task DeletePairsAsync(IReadOnlyList<string> pairIds, CancellationToken ct)
     {
         await using var conn = await OpenAsync();
-        await using var cmd  = conn.CreateCommand();
+        using var tx = conn.BeginTransaction();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = "DELETE FROM file_records WHERE sync_pair_id=@p; DELETE FROM pair_state WHERE sync_pair_id=@p; DELETE FROM deferred_downloads WHERE pair=@p; DELETE FROM pending_publications WHERE pair=@p; DELETE FROM pending_inventory WHERE pair=@p;";
-        cmd.Parameters.AddWithValue("@p", syncPairId);
-        await cmd.ExecuteNonQueryAsync();
+        var parameter = cmd.Parameters.Add("@p", SqliteType.Text);
+        foreach (var id in pairIds)
+        {
+            parameter.Value = id;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        tx.Commit();
     }
 
     // -------------------------------------------------------------------------

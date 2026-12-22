@@ -21,6 +21,42 @@ public sealed class FileStateStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task FailedRemoteReset_RollsBackAllPairsAndRetryClearsOnlyChangedState()
+    {
+        var name = Guid.NewGuid().ToString("N");
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={name};Mode=Memory;Cache=Shared");
+        await connection.OpenAsync();
+        using var store = new FileStateStore(name, connection, Microsoft.Extensions.Logging.Abstractions.NullLogger<FileStateStore>.Instance);
+        await store.InitializeAsync();
+        foreach (var id in new[] { "first", "second", "untouched" })
+        {
+            await store.SavePageTokenAsync(id, "old");
+            await store.UpsertRecordAsync(new FileRecord { SyncPairId = id, RelativePath = "same.txt",
+                Side = SyncSide.Remote, DriveFileId = "old-id" });
+        }
+        using var command = connection.CreateCommand();
+        command.CommandText = "CREATE TRIGGER fail_reset BEFORE DELETE ON pair_state WHEN OLD.sync_pair_id='second' BEGIN SELECT RAISE(ABORT,'test interruption'); END;";
+        await command.ExecuteNonQueryAsync();
+        string[] changed = ["first", "second"];
+        await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => store.DeletePairsAsync(changed, default));
+        foreach (var id in changed)
+        {
+            (await store.GetPageTokenAsync(id)).Should().Be("old");
+            (await store.GetRecordAsync(id, SyncSide.Remote, "same.txt"))!.DriveFileId.Should().Be("old-id");
+        }
+        command.CommandText = "DROP TRIGGER fail_reset";
+        await command.ExecuteNonQueryAsync();
+        await store.DeletePairsAsync(changed, default);
+        foreach (var id in changed)
+        {
+            (await store.GetPageTokenAsync(id)).Should().BeNull();
+            (await store.GetRecordAsync(id, SyncSide.Remote, "same.txt")).Should().BeNull();
+        }
+        (await store.GetPageTokenAsync("untouched")).Should().Be("old");
+        (await store.GetRecordAsync("untouched", SyncSide.Remote, "same.txt"))!.DriveFileId.Should().Be("old-id");
+    }
+
+    [Fact]
     public async Task UpsertRecord_ThenGetRecord_ReturnsCorrectData()
     {
         var record = TestHelpers.CreateFileRecord(relativePath: "docs/report.txt");

@@ -258,23 +258,8 @@ public sealed partial class SyncItApp : ApplicationContext
                             _logger.LogInformation("Config reloaded — restarting engines...");
                             await StopEnginesCoreAsync();
 
-                            var oldConfig = _config;
-                            _config = newConfig;
                             var liveCt = _engineCts.Token;
-
-                            // If a pair's remote (account, shared drive or folder) changed, forget only that pair's state.
-                            AccountRegistry.Migrate(newConfig, p => CredentialHelper.TokenExists(PathHelper.Expand(p)));
-                            var changedPairs = AccountRegistry.PairsWithChangedRemote(oldConfig, newConfig);
-                            if (changedPairs.Count > 0)
-                            {
-                                var store = CreateStateStore();
-                                await store.InitializeAsync(liveCt);
-                                foreach (var id in changedPairs)
-                                {
-                                    _logger.LogInformation("Pair '{Id}' remote changed — resetting its sync state.", id);
-                                    await store.DeletePairAsync(id);
-                                }
-                            }
+                            await AdoptReloadAsync(newConfig, liveCt);
                             var newPair = newConfig.SyncPairs.FirstOrDefault(p => p.Enabled);
 
                             // Recreate overlay store for the (possibly new) sync folder path
@@ -656,35 +641,32 @@ public sealed partial class SyncItApp : ApplicationContext
 
     private Task StopEnginesAsync() => _lifecycle.RunAsync(StopEnginesCoreAsync);
 
+    // Keep the last applied scope until every changed pair has been reset. A retry
+    // must compare against that scope, including when a changed pair is disabled.
+    private async Task AdoptReloadAsync(SyncConfig next, CancellationToken ct)
+    {
+        AccountRegistry.Migrate(next, p => CredentialHelper.TokenExists(PathHelper.Expand(p)));
+        var changed = AccountRegistry.PairsWithChangedRemote(_config, next);
+        if (changed.Count > 0)
+        {
+            using var store = new FileStateStore(next.StateDbPath, CreateLogger<FileStateStore>());
+            await store.InitializeAsync(ct);
+            await store.DeletePairsAsync(changed, ct);
+        }
+        ConfigDiff.ApplyHotSettings(_config, next);
+        _config = next;
+    }
+
     /// <summary>Config reload that only touches the pairs that changed (1.4+). Other pairs keep running - no rescans.</summary>
     private async Task ApplyPartialReloadAsync(SyncConfig newConfig, ReloadPlan plan, GoogleDriveService fallbackDrive)
     {
-        var running = _config;
-        ConfigDiff.ApplyHotSettings(running, newConfig);
-        if (plan.IsNoop)
-        {
-            _config = newConfig;
-            ConfigDiff.ApplyHotSettings(_config, newConfig);
-            _logger.LogInformation("Config reloaded - no sync folder changed, nothing restarted.");
-            LogAccountsReady();
-            return;
-        }
         _logger.LogInformation("Config reloaded - stopping {Stop} and starting {Start} pair(s); others keep running.", plan.Stop.Count, plan.Start.Count);
         if (plan.Stop.Count > 0) await StopEnginesCoreAsync(plan.Stop);
-
-        var oldConfig = _config;
-        _config = newConfig;
-        AccountRegistry.Migrate(newConfig, p => CredentialHelper.TokenExists(PathHelper.Expand(p)));
-        var changed = AccountRegistry.PairsWithChangedRemote(oldConfig, newConfig).Where(plan.Start.Contains).ToList();
-        if (changed.Count > 0)
+        await AdoptReloadAsync(newConfig, _engineCts.Token);
+        if (plan.IsNoop)
         {
-            var store = CreateStateStore();
-            await store.InitializeAsync(_engineCts.Token);
-            foreach (var id in changed)
-            {
-                _logger.LogInformation("Pair '{Id}' remote changed — resetting its sync state.", id);
-                await store.DeletePairAsync(id);
-            }
+            LogAccountsReady();
+            return;
         }
 
         foreach (var (id, paused) in plan.PauseChanges)
