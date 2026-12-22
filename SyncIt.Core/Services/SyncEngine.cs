@@ -78,9 +78,10 @@ public sealed partial class SyncEngine : ISyncEngine
     public static IVolumeInfo Volumes { get; set; } = new WindowsVolumeInfo();
     private bool _diskMissingReported;
 
-    private bool IsHeld()
+    private bool IsHeld() => RecoveryOnly || _deletionCoordinator.FrozenCount > 0 || IsPausedOrUnavailable();
+
+    private bool IsPausedOrUnavailable()
     {
-        if (RecoveryOnly || _deletionCoordinator.FrozenCount > 0) return true;
         if (Volatile.Read(ref _paused) == 1) return true;
         if (_localRootMissing) return true;
         if (!RemovableDrives.IsAvailable(_pair, Volumes))
@@ -124,14 +125,15 @@ public sealed partial class SyncEngine : ISyncEngine
 
     // Semaphore: max 3 concurrent transfers
     private volatile bool _starting;
+    public bool StartupPending => _starting && !RecoveryOnly && !_stopping;
     private Task _startupRetry = Task.CompletedTask;
     private volatile bool _stopping;
     private long _interruptedTransfers;
 
     private bool TransferBlocked()
     {
-        if (_deletionCoordinator.FrozenCount == 0) return false;
-        // A review can close before the caller reaches the checkpoint. Remember
+        if (!_stopping && !IsHeld()) return false;
+        // A hold can end before the caller reaches the checkpoint. Remember
         // actual skipped work independently of the current review count.
         Interlocked.Increment(ref _interruptedTransfers);
         return true;
@@ -251,6 +253,12 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
 
+        if (IsPausedOrUnavailable())
+        {
+            await _deletionCoordinator.RenotifyFrozenAsync(pair.Id, ct);
+            return;
+        }
+
         // Steps 2-3: Initialize polling and validate access. Local reviews remain available offline.
         try
         {
@@ -273,7 +281,10 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
 
+        ct.ThrowIfCancellationRequested();
+        if (IsPausedOrUnavailable()) return;
         await RecoverPublicationsAsync(pair, ct);
+        if (IsPausedOrUnavailable()) return;
         // Step 4: Watch only after access validation succeeds.
         SetupFileSystemWatcher(pair);
 
@@ -294,13 +305,13 @@ public sealed partial class SyncEngine : ISyncEngine
                 {
                     var before = Interlocked.Read(ref _interruptedTransfers);
                     await InitialSyncAsync(pair, token);
-                    if (_deletionCoordinator.FrozenCount == 0 && before == Interlocked.Read(ref _interruptedTransfers))
+                    if (!TransferBlocked() && before == Interlocked.Read(ref _interruptedTransfers))
                         await _stateStore.SetInventoryPendingAsync(pair.Id, false, token);
                 }
                 var interruptions = Interlocked.Read(ref _interruptedTransfers);
-                if (_deletionCoordinator.FrozenCount == 0) await CompareInventoryAsync(ct);
+                if (!IsHeld()) await CompareInventoryAsync(ct);
                 else deferred = CompareInventoryAsync;
-                if (_deletionCoordinator.FrozenCount > 0 || interruptions != Interlocked.Read(ref _interruptedTransfers))
+                if (IsHeld() || interruptions != Interlocked.Read(ref _interruptedTransfers))
                     deferred = CompareInventoryAsync;
             }
             else
@@ -325,7 +336,7 @@ public sealed partial class SyncEngine : ISyncEngine
         }
 
         _lastError = null;
-        SetState(SyncState.Idle);
+        SetState(Volatile.Read(ref _paused) == 1 ? SyncState.Paused : SyncState.Idle);
 
         // Step 6: Start the change consumer and poll loop concurrently
         var linkedCt = ct;
@@ -478,7 +489,13 @@ public sealed partial class SyncEngine : ISyncEngine
     }
 
     public void Pause()  { Interlocked.Exchange(ref _paused, 1); SetState(SyncState.Paused); }
-    public void Resume() { if (!RecoveryOnly) { Interlocked.Exchange(ref _paused, 0); SetState(SyncState.Idle); } }
+    public void Resume()
+    {
+        if (RecoveryOnly) return;
+        Interlocked.Exchange(ref _paused, 0);
+        SetState(SyncState.Idle);
+        if (StartupPending) WakeUp();
+    }
 
     public async Task TriggerSyncAsync(CancellationToken ct)
     {
@@ -510,7 +527,8 @@ public sealed partial class SyncEngine : ISyncEngine
         SyncPairId         = _pair.Id,
         LocalPath          = _pair.LocalPath,
         RemoteFolderName   = _pair.RemoteFolderName,
-        State              = _deletionCoordinator.FrozenCount > 0 ? SyncState.DeletionFrozen : _state,
+        State              = _deletionCoordinator.FrozenCount > 0 ? SyncState.DeletionFrozen :
+                             !RecoveryOnly && Volatile.Read(ref _paused) == 1 ? SyncState.Paused : _state,
         PendingDeletions   = _deletionCoordinator.FrozenCount,
         PendingChanges     = _changeQueue.ReadyCount + _changeQueue.PendingCount,
         FailedOperations   = _retryTracker?.FailedCount ?? 0,
@@ -1558,7 +1576,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     private bool DelayWrite(ChangeEvent? watcher)
     {
-        if (!TransferBlocked() && (watcher is null || !IsHeld())) return false;
+        if (!TransferBlocked()) return false;
         // Inventory and poll work retain their checkpoints. A watcher event
         // has already left the queue, so replay it after the hold instead.
         if (watcher != null) _changeQueue.Enqueue(watcher);

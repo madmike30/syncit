@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Respect pauses during startup validation and inventory, retain per-account and pair pauses on global resume, and wake failed startups on reconnect.
 - Retry failed Drive startup and interrupted scans on reconnect, Sync Now or the next retry interval. Clear pending Explorer status after a no-op watcher event.
 - Skip reverted and duplicate watcher edits. Check Drive content on replay even when the revision ID is unavailable.
 - Preserve the last shared content on rename so a paused upload checks for newer Drive edits when it resumes.

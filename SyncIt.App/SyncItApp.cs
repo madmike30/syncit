@@ -641,8 +641,8 @@ public sealed partial class SyncItApp : ApplicationContext
             var acct = AccountRegistry.ForPair(_config, pair);
             _logger.LogInformation("Starting pair {Id} for account {Account} ({AccountId}): {Local} <-> {Remote}",
                 pair.Id, acct?.Email ?? "?", acct?.Id ?? "?", pair.LocalPath, AccountColors.RemoteLocation(pair));
+            if (pair.Paused || _globalPaused || acct?.Paused == true) engine.Pause();
             await engine.StartAsync(pair, ct);
-            if (pair.Paused || _globalPaused || AccountRegistry.ForPair(_config, pair)?.Paused == true) engine.Pause();
         }
 
         _logger.LogInformation("Started {Count} sync engine(s).", _engines.Count);
@@ -1006,12 +1006,7 @@ public sealed partial class SyncItApp : ApplicationContext
             getStatus:        () => _lastStatus,
             getTransfers:     () => _activeTransfers,
             syncNow:          () => { foreach (var e in _engines) _ = Task.Run(() => e.TriggerSyncAsync(_engineCts.Token)); },
-            pauseResume:      () =>
-            {
-                _globalPaused = !_globalPaused;
-                foreach (var e in _engines) { if (_globalPaused) e.Pause(); else e.Resume(); }
-                PushStatus();
-            },
+            pauseResume:      () => OnPauseResume(null, EventArgs.Empty),
             isPaused:         () => _globalPaused,
             fetchActivity:    async () => _activityLog is null ? null : await _activityLog.GetRecentAsync(200, sinceUtc: _sessionStartUtc),
             changeSyncFolder: pairId => ChangeSyncFolder(pairId),
@@ -1092,9 +1087,14 @@ public sealed partial class SyncItApp : ApplicationContext
     private void OnPauseResume(object? sender, EventArgs e)
     {
         _globalPaused = !_globalPaused;
-        foreach (var engine in _engines)
+        SyncEngine[] engines;
+        lock (_enginesLock) engines = _engines.ToArray();
+        var config = _config;
+        foreach (var engine in engines)
         {
-            if (_globalPaused) engine.Pause();
+            var pair = SyncPairPlanner.Owner(config, engine.PairId);
+            if (_globalPaused || pair is not { Enabled: true, Paused: false } ||
+                AccountRegistry.ForPair(config, pair)?.Paused == true) engine.Pause();
             else engine.Resume();
         }
         PushStatus();
@@ -1573,7 +1573,7 @@ public sealed partial class SyncItApp : ApplicationContext
     {
         SyncEngine[] snapshot;
         lock (_enginesLock) { snapshot = _engines.ToArray(); }
-        var waking = snapshot.Where(e => e.ConsecutiveCycleFailures > 0 || reason == "resumed from sleep").ToArray();
+        var waking = snapshot.Where(e => e.StartupPending || e.ConsecutiveCycleFailures > 0 || reason == "resumed from sleep").ToArray();
         if (waking.Length == 0) return;
         _logger.LogInformation("Connectivity change ({Reason}); retrying sync now for {Count} pair(s).", reason, waking.Length);
         foreach (var e in waking) e.WakeUp();

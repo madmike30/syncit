@@ -1621,6 +1621,48 @@ public sealed class V14FeatureTests
         (await h.Store.InventoryPendingAsync(h.Pair.Id, ct)).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartupPause_HoldsValidationAndInventoryUntilResume(bool duringScan)
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path);
+        await using var engine = h.Engine;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        var path = Path.Combine(temp.Path, "incoming.txt");
+        var item = new DriveFile { Id = "file", Name = "incoming.txt", MimeType = "text/plain",
+            Md5Checksum = "22af645d1859cb5ca6da0c484f1f37ea", HeadRevisionId = "r1", Size = 3 };
+        var paused = false;
+        void PauseOnce()
+        {
+            if (paused) return;
+            engine.Pause();
+            paused = true;
+        }
+        h.Drive.Setup(d => d.GetStartPageTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("before");
+        h.Drive.Setup(d => d.GetFileAsync(h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .Callback(() => { if (!duringScan) PauseOnce(); })
+            .ReturnsAsync(new DriveFile { Id = h.Pair.RemoteFolderId });
+        h.Drive.Setup(d => d.ListFilesWithPathsAsync(h.Pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Callback(() => { if (duringScan) PauseOnce(); }).Returns(() => Items((item, item.Name)));
+        h.Drive.Setup(d => d.DownloadFileAsync("file", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, output, _, _) => output.Write("new"u8))
+            .Returns(Task.CompletedTask);
+
+        await engine.StartAsync(h.Pair, ct);
+        engine.GetStatus().State.Should().Be(SyncState.Paused);
+        File.Exists(path).Should().BeFalse();
+        h.Drive.Invocations.Should().NotContain(i => i.Method.Name == "DownloadFileAsync");
+        if (duringScan) (await h.Store.InventoryPendingAsync(h.Pair.Id, ct)).Should().BeTrue();
+        engine.Resume();
+        while (!File.Exists(path) || await h.Store.InventoryPendingAsync(h.Pair.Id, ct))
+            await Task.Delay(25, ct);
+        File.ReadAllText(path).Should().Be("new");
+        h.Drive.Invocations.Count(i => i.Method.Name == "DownloadFileAsync").Should().Be(1);
+    }
+
     [Fact]
     public async Task Shutdown_CancelsStartupRetryBeforeWatcherAndPoll()
     {
