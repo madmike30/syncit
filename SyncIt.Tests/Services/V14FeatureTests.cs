@@ -372,6 +372,56 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Fact]
+    public async Task StopDuringRestore_CancelsAndJoinsBeforeReplacement()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var item = new DeletionRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "file.txt", DriveFileId = "id", TriggerReason = "DeletedLocally" };
+        foreach (var side in new[] { SyncSide.Remote, SyncSide.Local })
+            await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = side,
+                RelativePath = item.RelativePath, DriveFileId = "id" });
+        var atCommit = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()))
+            .Returns(async (string id, CancellationToken token) =>
+            {
+                if (++reads == 2)
+                {
+                    atCommit.SetResult(token);
+                    await release.Task.WaitAsync(timeout.Token); // emulate a late response ignoring cancellation
+                }
+                return new DriveFile { Id = id, Name = "file.txt", MimeType = "text/plain", HeadRevisionId = "one" };
+            });
+        h.Drive.Setup(d => d.GetRelativePathAsync("id", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(item.RelativePath);
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.WriteByte(42))
+            .Returns(Task.CompletedTask);
+        var restore = h.Engine.RestoreMissingAsync(item, timeout.Token);
+        var token = await atCommit.Task.WaitAsync(timeout.Token);
+        var stop = h.Engine.DisposeAsync().AsTask();
+        try
+        {
+            // CancelAsync dispatches linked token callbacks asynchronously.
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            await Task.WhenAny(stop, cancelled.Task).WaitAsync(timeout.Token);
+            stop.IsCompleted.Should().BeFalse();
+            token.IsCancellationRequested.Should().BeTrue();
+        }
+        finally { release.SetResult(); }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => restore);
+        await stop.WaitAsync(timeout.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Engine.RestoreMissingAsync(item, default));
+        File.Exists(Path.Combine(root.Path, item.RelativePath)).Should().BeFalse();
+        (await h.Store.PendingPublicationsAsync(h.Pair.Id, default)).Should().BeEmpty();
+        h.Del.Invocations.Should().NotContain(i => i.Method.Name == "ResolveAsync");
+    }
+
     [Theory]
     [InlineData("parent")]
     [InlineData("revision")]

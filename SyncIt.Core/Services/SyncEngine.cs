@@ -135,6 +135,8 @@ public sealed partial class SyncEngine : ISyncEngine
         Interlocked.Increment(ref _interruptedTransfers);
         return true;
     }
+    // Recovery-only engines never start the polling CTS, but still accept explicit restores.
+    private readonly CancellationTokenSource _restoreStop = new();
     private readonly SemaphoreSlim _cycleLock = new(1, 1);
     private readonly SemaphoreSlim _publicationLock = new(1, 1);
     private readonly SemaphoreSlim _transferSlim = new(3, 3);
@@ -391,13 +393,28 @@ public sealed partial class SyncEngine : ISyncEngine
             _pair.KeepsDriveItem(file.Id) ||
             await _driveService.GetRelativePathAsync(item.DriveFileId, _pair.RemoteFolderId, ct) is not { } remotePath)
             throw new InvalidOperationException("The Drive item has changed. Review it again.");
+        ct.ThrowIfCancellationRequested();
         await ValidateReviewNameAsync(item, file, remotePath, ct);
         return file;
     }
 
     public async Task RestoreMissingAsync(DeletionRecord item, CancellationToken ct)
     {
+        // A config reload must join a restore before replacing this engine or its state.
+        await _cycleLock.WaitAsync(ct);
+        try
+        {
+            if (_stopping) throw new OperationCanceledException("The sync engine is stopping.");
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _restoreStop.Token);
+            await RestoreMissingCoreAsync(item, linked.Token);
+        }
+        finally { _cycleLock.Release(); }
+    }
+
+    private async Task RestoreMissingCoreAsync(DeletionRecord item, CancellationToken ct)
+    {
         var file = await ReviewedFileAsync(item, ct);
+        ct.ThrowIfCancellationRequested();
         var path = PathHelper.ToAbsolute(_pair.LocalPath, item.RelativePath);
         var folder = file.MimeType == "application/vnd.google-apps.folder";
         if (IOFile.Exists(path) || (!folder && Directory.Exists(path)) || !Directory.Exists(_pair.LocalPath))
@@ -2829,6 +2846,7 @@ public sealed partial class SyncEngine : ISyncEngine
     public async ValueTask DisposeAsync()
     {
         _stopping = true;
+        await _restoreStop.CancelAsync();
         // Cancel running consumer/poll tasks
         if (_internalCts is not null)
         {
@@ -2849,10 +2867,11 @@ public sealed partial class SyncEngine : ISyncEngine
         }
 
         StopFileSystemWatcher();
-        // Sync Now may be executing independently of the scheduled poll.
+        // Sync Now and explicit restores can run independently of the scheduled poll.
         // Leave the managed gate available for any queued callers to observe shutdown.
         await _cycleLock.WaitAsync();
         _cycleLock.Release();
+        _restoreStop.Dispose();
         _publicationLock.Dispose();
         _transferSlim.Dispose();
         if (_changeQueue is IDisposable d) d.Dispose();

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Cancel and drain manual restores before replacing a sync engine, including during empty-root recovery.
 - Clarify in Settings that backup-only mode supports manual restore to the PC.
 - Recheck an occupied name if the Drive rename arrived during the upload lookup.
 - Report uploads blocked by an occupied cloud-only name and retry when that Drive item changes.
