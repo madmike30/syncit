@@ -355,6 +355,31 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Keep_RequiresOriginalFrozenSelectionBeforeAnySideEffect()
+    {
+        await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));
+        var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
+        item.TriggerReason = "MissingAtStartup";
+        DeletionCoordinator? origin = null;
+        IReadOnlyList<DeletionRecord> shown = [];
+        _coordinator.DeletionFreezeTriggered += (sender, rows) => (origin, shown) = (sender, rows);
+        await _coordinator.SubmitAsync(_pair, [item]);
+        origin.Should().BeSameAs(_coordinator);
+        var row = shown.Single();
+        int saves = 0;
+        Task Save() { saves++; return Task.CompletedTask; }
+        Task Keep(params DeletionRecord[] rows) => origin!.KeepReviewedAsync(_pair.Id, rows, Save, default);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row with { RelativePath = "other.txt" }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row, row with { Id = "stale" }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row with { DriveFileId = "changed" }));
+        saves.Should().Be(0);
+        await Keep(row);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row));
+        saves.Should().Be(1);
+        origin!.FrozenCount.Should().Be(0);
+    }
+
+    [Fact]
     public async Task OfflineBatch_FreezesEvenOne_AndDoesNotDuplicateAfterRestart()
     {
         await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));

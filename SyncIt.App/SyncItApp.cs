@@ -1666,53 +1666,66 @@ public sealed partial class SyncItApp : ApplicationContext
     // Deletion freeze (engine event → UI)
     // =========================================================================
 
-    private readonly HashSet<string> _reviewing = new();
+    private readonly HashSet<DeletionCoordinator> _reviewing = new();
 
-    private void OnDeletionFreezeTriggered(string pairId, IReadOnlyList<DeletionRecord> records)
+    private void OnDeletionFreezeTriggered(DeletionCoordinator source, IReadOnlyList<DeletionRecord> records)
     {
         if (records.Count == 0 || _uiInvoker.IsDisposed) return;
+        var pairId = records[0].SyncPairId;
+        // A coordinator belongs to one engine and one bound journal scope. Pair IDs survive reloads.
+        bool IsCurrent()
+        {
+            lock (_enginesLock) return _coordByPair.GetValueOrDefault(pairId) == source;
+        }
         _uiInvoker.BeginInvoke(new Action(async () =>
         {
-            if (!_reviewing.Add(pairId)) return;
+            if (!_reviewing.Add(source)) return;
             try
             {
                 SyncEngine? engine;
-                DeletionCoordinator? coordinator;
                 lock (_enginesLock)
                 {
+                    if (_coordByPair.GetValueOrDefault(pairId) != source) return;
                     engine = _engines.FirstOrDefault(e => e.PairId == pairId);
-                    coordinator = _coordByPair.GetValueOrDefault(pairId);
                 }
-                var pair = _config.SyncPairs.FirstOrDefault(p => p.Id == pairId);
-                if (engine is null || coordinator is null || pair is null) return;
+                if (engine is null) return;
                 var ct = _engineCts.Token;
                 _notifyIcon.Icon = _iconManager.WarningIcon;
                 using var form = new DeletionWarningForm(PairAccountLabel(pairId) ?? pairId, records, engine.RecoveryOnly);
                 form.ShowDialog();
                 var selected = form.Selection;
-                if (form.Decision == ReviewAction.Hold || selected.Length == 0) return;
-                lock (_enginesLock)
-                    if (_coordByPair.GetValueOrDefault(pairId) != coordinator) return;
-                if (selected.Any(r => r.ManualOnly))
+                var decision = form.Decision;
+                if (decision == ReviewAction.Hold || selected.Length == 0 || !IsCurrent()) return;
+                if (decision == ReviewAction.Restore)
                 {
-                    if (form.Decision == ReviewAction.Keep && selected.All(r => r.ManualOnly))
-                        await coordinator.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(), false, ct);
-                    return;
-                }
-                if (form.Decision == ReviewAction.Keep)
-                {
-                    SettingsFile.Keep(_config, pair, SyncEngine.KeepPaths(selected), ct,
-                        selected.Where(r => r.Side == SyncSide.Remote).Select(r => r.DriveFileId));
-                    engine.ApplyCloudExclusions(pair);
-                    await engine.RetireCloudOnlyAsync(ct);
-                }
-                if (form.Decision == ReviewAction.Restore)
-                {
+                    // Restore joins engine shutdown itself, so a reload can cancel a long download.
                     foreach (var item in selected) await engine.RestoreMissingAsync(item, ct);
                     return;
                 }
-                await coordinator.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(),
-                    form.Decision == ReviewAction.Trash, ct);
+                await _lifecycle.RunAsync(async () =>
+                {
+                    if (!IsCurrent()) return;
+                    if (selected.Any(r => r.ManualOnly))
+                    {
+                        if (decision == ReviewAction.Keep && selected.All(r => r.ManualOnly))
+                            await source.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(), false, ct);
+                        return;
+                    }
+                    if (decision == ReviewAction.Keep)
+                    {
+                        var pair = _config.SyncPairs.Single(p => p.Id == pairId);
+                        await source.KeepReviewedAsync(pairId, selected, async () =>
+                        {
+                            SettingsFile.Keep(_config, pair, SyncEngine.KeepPaths(selected), ct,
+                                selected.Where(r => r.Side == SyncSide.Remote).Select(r => r.DriveFileId));
+                            engine.ApplyCloudExclusions(pair);
+                            await engine.RetireCloudOnlyAsync(ct);
+                        }, ct);
+                        return;
+                    }
+                    if (decision == ReviewAction.Trash)
+                        await source.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(), true, ct);
+                }, ct);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
@@ -1720,7 +1733,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 _logger.LogError(ex, "Safety review failed for {PairId}", pairId);
                 MessageBox.Show("Review incomplete. Check the remaining held items before resuming.", "SyncIt");
             }
-            finally { _reviewing.Remove(pairId); }
+            finally { _reviewing.Remove(source); }
         }));
     }
 

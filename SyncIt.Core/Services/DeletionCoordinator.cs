@@ -26,7 +26,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
     private volatile int _frozenCount;
     public int FrozenCount => _frozenCount;
 
-    public event Action<string, IReadOnlyList<DeletionRecord>>? DeletionFreezeTriggered;
+    public event Action<DeletionCoordinator, IReadOnlyList<DeletionRecord>>? DeletionFreezeTriggered;
 
     public DeletionCoordinator(
         SyncConfig config,
@@ -244,6 +244,28 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         finally { _gate.Release(); }
     }
 
+    // The UI can outlive a reload or a previous decision. Check the entire selection
+    // under the same gate as resolution, before committing any exclusions.
+    public async Task KeepReviewedAsync(string pairId, IReadOnlyList<DeletionRecord> selected,
+        Func<Task> persist, CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var remaining = selected.ToDictionary(r => r.Id);
+            await foreach (var row in _journal.GetFrozenAsync(pairId, ct))
+                if (remaining.TryGetValue(row.Id, out var shown) && row == shown && !row.ManualOnly)
+                    remaining.Remove(row.Id);
+            if (selected.Count == 0 || remaining.Count != 0)
+                throw new InvalidOperationException("The selection changed. Reopen the review.");
+
+            await persist();
+            await _journal.ResolveAsync(pairId, selected.Select(r => r.Id).ToArray(), false, ct);
+            _frozenCount = await _journal.CountPendingAsync(pairId, ct) - await _journal.CountActivePendingAsync(pairId, ct);
+        }
+        finally { _gate.Release(); }
+    }
+
     public async Task RenotifyFrozenAsync(string syncPairId, CancellationToken ct = default)
     {
         var frozen = new List<DeletionRecord>();
@@ -258,7 +280,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         if (frozen.Count > 0)
         {
             _logger.LogWarning("Re-notifying about {Count} frozen deletions from previous session for pair {PairId}.", frozen.Count, syncPairId);
-            DeletionFreezeTriggered?.Invoke(syncPairId, frozen);
+            DeletionFreezeTriggered?.Invoke(this, frozen);
         }
     }
 
