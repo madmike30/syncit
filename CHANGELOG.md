@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Serialize complete settings reloads, reread the latest exclusions and check the original journal scope before applying a review.
 - Bind queued reviews to their original engine and validate the complete frozen selection before saving exclusions.
 - Cancel and drain manual restores before replacing a sync engine, including during empty-root recovery.
 - Clarify in Settings that backup-only mode supports manual restore to the PC.

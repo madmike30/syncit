@@ -1,3 +1,6 @@
+using SyncIt.Core.Models;
+using SyncIt.Core.Services;
+
 namespace SyncIt.Core.Helpers;
 
 /// <summary>
@@ -8,6 +11,15 @@ namespace SyncIt.Core.Helpers;
 public sealed class EngineLifecycleGate
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+
+    // Watcher notifications are hints. A queued snapshot may predate a Keep or a
+    // previous restart. Read, plan, stop and start within one lifecycle operation.
+    public Task ReloadAsync(SyncConfigFile settings, Func<SyncConfig, Task> apply) =>
+        RunAsync(async () =>
+        {
+            var current = settings.ReadForReload();
+            if (current != null) await apply(current).ConfigureAwait(false);
+        });
 
     public async Task RunAsync(Func<Task> action, CancellationToken ct = default)
     {

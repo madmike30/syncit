@@ -84,12 +84,20 @@ public sealed class DeletionJournal : IDisposable
     }
 
     // A review is valid only for the same local root and Drive identity, including after offline edits.
-    public async Task BindScopeAsync(SyncPair pair, CancellationToken ct = default)
-    {
-        var scope = System.Text.Json.JsonSerializer.Serialize(new {
+    private (string PairId, string Scope)? _boundScope;
+
+    private static string ScopeKey(SyncPair pair) =>
+        System.Text.Json.JsonSerializer.Serialize(new {
             Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(PathHelper.Expand(pair.LocalPath))).ToUpperInvariant(),
             pair.AccountId, pair.SharedDriveId, pair.RemoteFolderId
         });
+
+    internal bool MatchesScope(SyncPair? pair) =>
+        pair != null && _boundScope == (pair.Id, ScopeKey(pair));
+
+    public async Task BindScopeAsync(SyncPair pair, CancellationToken ct = default)
+    {
+        var scope = ScopeKey(pair);
         await using var conn = await OpenAsync(ct);
         using var tx = conn.BeginTransaction();
         await using var cmd = conn.CreateCommand();
@@ -108,6 +116,7 @@ public sealed class DeletionJournal : IDisposable
         cmd.Parameters.AddWithValue("@frozen", (int)DeletionStatus.Frozen);
         await cmd.ExecuteNonQueryAsync(ct);
         tx.Commit();
+        _boundScope = (pair.Id, scope);
     }
 
     public async Task<int> RecordFailureAsync(string id, CancellationToken ct)

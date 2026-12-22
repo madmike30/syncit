@@ -231,59 +231,63 @@ public sealed partial class SyncItApp : ApplicationContext
             // Start engines
             await StartEnginesAsync(driveService, globFilter, atomicWriter, ct);
 
-            _configWatcher.ConfigReloaded += newConfig =>
+            _configWatcher.ConfigReloaded += snapshot =>
             {
                 // Account switch / disconnect restart engines themselves; a second restart from the
                 // file watcher is what created two engines for one folder in 1.1.0.
-                if (_suppressConfigReload || SettingsFile.IsQuietSnapshot(newConfig)) return;
+                if (_suppressConfigReload || SettingsFile.IsQuietSnapshot(snapshot)) return;
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        var plan = ConfigDiff.Plan(_config, newConfig);
-                        if (!plan.RestartAll)
+                        await _lifecycle.ReloadAsync(SettingsFile, async newConfig =>
                         {
-                            await ApplyPartialReloadAsync(newConfig, plan, driveService);
-                            return;
-                        }
-                        _logger.LogInformation("Config reloaded — restarting engines...");
-                        await StopEnginesAsync();
-
-                        var oldConfig = _config;
-                        _config = newConfig;
-                        var liveCt = _engineCts.Token;
-
-                        // If a pair's remote (account, shared drive or folder) changed, forget only that pair's state.
-                        AccountRegistry.Migrate(newConfig, p => CredentialHelper.TokenExists(PathHelper.Expand(p)));
-                        var changedPairs = AccountRegistry.PairsWithChangedRemote(oldConfig, newConfig);
-                        if (changedPairs.Count > 0)
-                        {
-                            var store = CreateStateStore();
-                            await store.InitializeAsync(liveCt);
-                            foreach (var id in changedPairs)
+                            if (_suppressConfigReload) return;
+                            var plan = ConfigDiff.Plan(_config, newConfig);
+                            if (!plan.RestartAll)
                             {
-                                _logger.LogInformation("Pair '{Id}' remote changed — resetting its sync state.", id);
-                                await store.DeletePairAsync(id);
+                                await ApplyPartialReloadAsync(newConfig, plan, driveService);
+                                return;
                             }
-                        }
-                        var newPair = newConfig.SyncPairs.FirstOrDefault(p => p.Enabled);
+                            _logger.LogInformation("Config reloaded — restarting engines...");
+                            await StopEnginesCoreAsync();
 
-                        // Recreate overlay store for the (possibly new) sync folder path
-                        var reloadGlobFilter = new GlobFilter();
-                        if (newPair is not null)
-                        {
-                            var newLocalPath = PathHelper.Expand(newPair.LocalPath);
-                            _overlayStore?.Dispose();
-                            _overlayStore = new CloudSyncProvider(newLocalPath, "SyncIt", CreateLogger<CloudSyncProvider>());
-                            await _overlayStore.InitializeAsync(
-                                isSyncedFilter: path => reloadGlobFilter.IsIncluded(path, newPair), liveCt);
-                            _logger.LogInformation("Overlay store recreated for new path: {Path}", newLocalPath);
-                        }
+                            var oldConfig = _config;
+                            _config = newConfig;
+                            var liveCt = _engineCts.Token;
 
-                        // Use current drive service and CTS (not stale captured locals)
-                        var currentDrive = _driveService as GoogleDriveService ?? driveService;
-                        await StartEnginesAsync(currentDrive, reloadGlobFilter, new AtomicFileWriter(CreateLogger<AtomicFileWriter>()), liveCt);
-                        LogAccountsReady();
+                            // If a pair's remote (account, shared drive or folder) changed, forget only that pair's state.
+                            AccountRegistry.Migrate(newConfig, p => CredentialHelper.TokenExists(PathHelper.Expand(p)));
+                            var changedPairs = AccountRegistry.PairsWithChangedRemote(oldConfig, newConfig);
+                            if (changedPairs.Count > 0)
+                            {
+                                var store = CreateStateStore();
+                                await store.InitializeAsync(liveCt);
+                                foreach (var id in changedPairs)
+                                {
+                                    _logger.LogInformation("Pair '{Id}' remote changed — resetting its sync state.", id);
+                                    await store.DeletePairAsync(id);
+                                }
+                            }
+                            var newPair = newConfig.SyncPairs.FirstOrDefault(p => p.Enabled);
+
+                            // Recreate overlay store for the (possibly new) sync folder path
+                            var reloadGlobFilter = new GlobFilter();
+                            if (newPair is not null)
+                            {
+                                var newLocalPath = PathHelper.Expand(newPair.LocalPath);
+                                _overlayStore?.Dispose();
+                                _overlayStore = new CloudSyncProvider(newLocalPath, "SyncIt", CreateLogger<CloudSyncProvider>());
+                                await _overlayStore.InitializeAsync(
+                                    isSyncedFilter: path => reloadGlobFilter.IsIncluded(path, newPair), liveCt);
+                                _logger.LogInformation("Overlay store recreated for new path: {Path}", newLocalPath);
+                            }
+
+                            // Use current drive service and CTS (not stale captured locals)
+                            var currentDrive = _driveService as GoogleDriveService ?? driveService;
+                            await StartEnginesCoreAsync(currentDrive, reloadGlobFilter, new AtomicFileWriter(CreateLogger<AtomicFileWriter>()), liveCt);
+                            LogAccountsReady();
+                        });
                     }
                     catch (Exception ex)
                     {
@@ -645,54 +649,53 @@ public sealed partial class SyncItApp : ApplicationContext
     private Task StopEnginesAsync() => _lifecycle.RunAsync(StopEnginesCoreAsync);
 
     /// <summary>Config reload that only touches the pairs that changed (1.4+). Other pairs keep running - no rescans.</summary>
-    private Task ApplyPartialReloadAsync(SyncConfig newConfig, ReloadPlan plan, GoogleDriveService fallbackDrive) =>
-        _lifecycle.RunAsync(async () =>
+    private async Task ApplyPartialReloadAsync(SyncConfig newConfig, ReloadPlan plan, GoogleDriveService fallbackDrive)
+    {
+        var running = _config;
+        ConfigDiff.ApplyHotSettings(running, newConfig);
+        if (plan.IsNoop)
         {
-            var running = _config;
-            ConfigDiff.ApplyHotSettings(running, newConfig);
-            if (plan.IsNoop)
-            {
-                _config = newConfig;
-                ConfigDiff.ApplyHotSettings(_config, newConfig);
-                _logger.LogInformation("Config reloaded - no sync folder changed, nothing restarted.");
-                LogAccountsReady();
-                return;
-            }
-            _logger.LogInformation("Config reloaded - stopping {Stop} and starting {Start} pair(s); others keep running.", plan.Stop.Count, plan.Start.Count);
-            if (plan.Stop.Count > 0) await StopEnginesCoreAsync(plan.Stop);
-
-            var oldConfig = _config;
             _config = newConfig;
-            AccountRegistry.Migrate(newConfig, p => CredentialHelper.TokenExists(PathHelper.Expand(p)));
-            var changed = AccountRegistry.PairsWithChangedRemote(oldConfig, newConfig).Where(plan.Start.Contains).ToList();
-            if (changed.Count > 0)
-            {
-                var store = CreateStateStore();
-                await store.InitializeAsync(_engineCts.Token);
-                foreach (var id in changed)
-                {
-                    _logger.LogInformation("Pair '{Id}' remote changed — resetting its sync state.", id);
-                    await store.DeletePairAsync(id);
-                }
-            }
-
-            foreach (var (id, paused) in plan.PauseChanges)
-            {
-                SyncEngine? e;
-                lock (_enginesLock) { e = _engines.FirstOrDefault(x => x.PairId == id); }
-                if (e is null) continue;
-                if (paused || _globalPaused) e.Pause(); else e.Resume();
-                _logger.LogInformation("Pair {Id} {State}.", id, paused ? "paused" : "resumed");
-            }
-
-            if (plan.Start.Count > 0)
-            {
-                var currentDrive = _driveService as GoogleDriveService ?? fallbackDrive;
-                await StartEnginesCoreAsync(currentDrive, new GlobFilter(), new AtomicFileWriter(CreateLogger<AtomicFileWriter>()), _engineCts.Token, plan.Start);
-            }
+            ConfigDiff.ApplyHotSettings(_config, newConfig);
+            _logger.LogInformation("Config reloaded - no sync folder changed, nothing restarted.");
             LogAccountsReady();
-            PushStatus();
-        });
+            return;
+        }
+        _logger.LogInformation("Config reloaded - stopping {Stop} and starting {Start} pair(s); others keep running.", plan.Stop.Count, plan.Start.Count);
+        if (plan.Stop.Count > 0) await StopEnginesCoreAsync(plan.Stop);
+
+        var oldConfig = _config;
+        _config = newConfig;
+        AccountRegistry.Migrate(newConfig, p => CredentialHelper.TokenExists(PathHelper.Expand(p)));
+        var changed = AccountRegistry.PairsWithChangedRemote(oldConfig, newConfig).Where(plan.Start.Contains).ToList();
+        if (changed.Count > 0)
+        {
+            var store = CreateStateStore();
+            await store.InitializeAsync(_engineCts.Token);
+            foreach (var id in changed)
+            {
+                _logger.LogInformation("Pair '{Id}' remote changed — resetting its sync state.", id);
+                await store.DeletePairAsync(id);
+            }
+        }
+
+        foreach (var (id, paused) in plan.PauseChanges)
+        {
+            SyncEngine? e;
+            lock (_enginesLock) { e = _engines.FirstOrDefault(x => x.PairId == id); }
+            if (e is null) continue;
+            if (paused || _globalPaused) e.Pause(); else e.Resume();
+            _logger.LogInformation("Pair {Id} {State}.", id, paused ? "paused" : "resumed");
+        }
+
+        if (plan.Start.Count > 0)
+        {
+            var currentDrive = _driveService as GoogleDriveService ?? fallbackDrive;
+            await StartEnginesCoreAsync(currentDrive, new GlobFilter(), new AtomicFileWriter(CreateLogger<AtomicFileWriter>()), _engineCts.Token, plan.Start);
+        }
+        LogAccountsReady();
+        PushStatus();
+    }
 
     private void LogAccountsReady() =>
         _logger.LogInformation("Accounts ready: {Count} of {Total} ({Emails}).", _credentials.Count, _config.Accounts.Count,
@@ -1688,7 +1691,7 @@ public sealed partial class SyncItApp : ApplicationContext
                     if (_coordByPair.GetValueOrDefault(pairId) != source) return;
                     engine = _engines.FirstOrDefault(e => e.PairId == pairId);
                 }
-                if (engine is null) return;
+                if (engine is null || !source.MatchesScope(_config.SyncPairs.SingleOrDefault(p => p.Id == pairId))) return;
                 var ct = _engineCts.Token;
                 _notifyIcon.Icon = _iconManager.WarningIcon;
                 using var form = new DeletionWarningForm(PairAccountLabel(pairId) ?? pairId, records, engine.RecoveryOnly);
@@ -1696,6 +1699,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 var selected = form.Selection;
                 var decision = form.Decision;
                 if (decision == ReviewAction.Hold || selected.Length == 0 || !IsCurrent()) return;
+                if (!source.MatchesScope(_config.SyncPairs.SingleOrDefault(p => p.Id == pairId))) return;
                 if (decision == ReviewAction.Restore)
                 {
                     // Restore joins engine shutdown itself, so a reload can cancel a long download.
@@ -1705,6 +1709,9 @@ public sealed partial class SyncItApp : ApplicationContext
                 await _lifecycle.RunAsync(async () =>
                 {
                     if (!IsCurrent()) return;
+                    var config = _config;
+                    var pair = config.SyncPairs.SingleOrDefault(p => p.Id == pairId);
+                    if (pair is null || !source.MatchesScope(pair)) return;
                     if (selected.Any(r => r.ManualOnly))
                     {
                         if (decision == ReviewAction.Keep && selected.All(r => r.ManualOnly))
@@ -1713,10 +1720,9 @@ public sealed partial class SyncItApp : ApplicationContext
                     }
                     if (decision == ReviewAction.Keep)
                     {
-                        var pair = _config.SyncPairs.Single(p => p.Id == pairId);
-                        await source.KeepReviewedAsync(pairId, selected, async () =>
+                        await source.KeepReviewedAsync(pair, selected, async () =>
                         {
-                            SettingsFile.Keep(_config, pair, SyncEngine.KeepPaths(selected), ct,
+                            SettingsFile.Keep(config, pair, SyncEngine.KeepPaths(selected), ct,
                                 selected.Where(r => r.Side == SyncSide.Remote).Select(r => r.DriveFileId));
                             engine.ApplyCloudExclusions(pair);
                             await engine.RetireCloudOnlyAsync(ct);

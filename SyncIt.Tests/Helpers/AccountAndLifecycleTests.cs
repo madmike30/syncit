@@ -2,11 +2,50 @@ using System.Text.Json;
 using FluentAssertions;
 using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
+using SyncIt.Core.Services;
 
 namespace SyncIt.Tests.Helpers;
 
 public sealed class AccountAndLifecycleTests
 {
+    [Fact]
+    public async Task ReloadQueuedDuringKeep_UsesLatestRootAndExclusions()
+    {
+        using var root = new TempDirectory();
+        var settings = new SyncConfigFile(Path.Combine(root.Path, "settings.json"));
+        var pair = new SyncPair { Id = "second", LocalPath = "A" };
+        var running = new SyncConfig { SyncPairs = [new SyncPair { Id = "first", LocalPath = "first" }, pair] };
+        settings.Save(running);
+        var gate = new EngineLifecycleGate();
+        var observed = new List<SyncConfig>();
+        Task Reload() => gate.ReloadAsync(settings, current =>
+        {
+            observed.Add(current);
+            return Task.CompletedTask;
+        });
+        Task first = Task.CompletedTask, second = Task.CompletedTask;
+        await gate.RunAsync(() =>
+        {
+            settings.Update(c => c.SyncPairs[1].LocalPath = "B");
+            first = Reload();
+            settings.Update(c => c.SyncPairs[1].LocalPath = "A");
+            second = Reload();
+            settings.Update(c => c.PollIntervalSeconds += 10);
+            settings.Keep(running, pair, ["keep.txt"], default, ["kept"]);
+            observed.Should().BeEmpty();
+            return Task.CompletedTask;
+        });
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
+        observed.Should().HaveCount(2);
+        foreach (var current in observed)
+        {
+            current.SyncPairs[1].LocalPath.Should().Be("A");
+            current.SyncPairs[1].CloudOnlyPaths.Should().Equal("keep.txt");
+            current.SyncPairs[1].KeepsDriveItem("kept").Should().BeTrue();
+            ConfigDiff.Plan(running, current).RestartAll.Should().BeTrue();
+        }
+    }
+
     [Fact]
     public void EnabledUnique_DropsDuplicatePairIdsAndFolders()
     {

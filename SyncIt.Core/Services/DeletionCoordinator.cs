@@ -244,14 +244,18 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
         finally { _gate.Release(); }
     }
 
+    public bool MatchesScope(SyncPair? pair) => _journal.MatchesScope(pair);
+
     // The UI can outlive a reload or a previous decision. Check the entire selection
     // under the same gate as resolution, before committing any exclusions.
-    public async Task KeepReviewedAsync(string pairId, IReadOnlyList<DeletionRecord> selected,
+    public async Task KeepReviewedAsync(SyncPair pair, IReadOnlyList<DeletionRecord> selected,
         Func<Task> persist, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
         try
         {
+            if (!MatchesScope(pair)) throw new InvalidOperationException("The reviewed folder changed.");
+            var pairId = pair.Id;
             var remaining = selected.ToDictionary(r => r.Id);
             await foreach (var row in _journal.GetFrozenAsync(pairId, ct))
                 if (remaining.TryGetValue(row.Id, out var shown) && row == shown && !row.ManualOnly)

@@ -360,6 +360,7 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         await _stateStore.UpsertRecordAsync(TestHelpers.CreateFileRecord(side: SyncSide.Remote));
         var item = TestHelpers.CreateDeletionRecord(side: SyncSide.Remote);
         item.TriggerReason = "MissingAtStartup";
+        await _journal.BindScopeAsync(_pair);
         DeletionCoordinator? origin = null;
         IReadOnlyList<DeletionRecord> shown = [];
         _coordinator.DeletionFreezeTriggered += (sender, rows) => (origin, shown) = (sender, rows);
@@ -368,10 +369,14 @@ public sealed class DeletionCoordinatorTests : IAsyncLifetime
         var row = shown.Single();
         int saves = 0;
         Task Save() { saves++; return Task.CompletedTask; }
-        Task Keep(params DeletionRecord[] rows) => origin!.KeepReviewedAsync(_pair.Id, rows, Save, default);
+        Task Keep(params DeletionRecord[] rows) => origin!.KeepReviewedAsync(_pair, rows, Save, default);
         await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row with { RelativePath = "other.txt" }));
         await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row, row with { Id = "stale" }));
         await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row with { DriveFileId = "changed" }));
+        var root = _pair.LocalPath;
+        _pair.LocalPath = Path.Combine(root, "replacement");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row));
+        _pair.LocalPath = root;
         saves.Should().Be(0);
         await Keep(row);
         await Assert.ThrowsAsync<InvalidOperationException>(() => Keep(row));

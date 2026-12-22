@@ -25,6 +25,15 @@ public sealed class SyncConfigFile(string path)
             return _quietSnapshot is not null && _quietSnapshot == JsonSerializer.Serialize(config, Options);
     }
 
+    internal SyncConfig? ReadForReload()
+    {
+        lock (_gate)
+        {
+            var current = Read();
+            return IsQuietSnapshot(current) ? null : current;
+        }
+    }
+
     public SyncConfig Load()
     {
         lock (_gate) return File.Exists(path) ? Read() : new SyncConfig();
