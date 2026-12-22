@@ -21,7 +21,7 @@ public sealed partial class SyncItApp
     private ToolStripMenuItem _encryptedRestoreItem = null!;
 
     // ── dry-run preview ───────────────────────────────────────────────────
-    private DialogResult ConfirmFirstSync(SyncPair pair, string localPath, IGoogleDriveService? drive)
+    private DialogResult ConfirmFirstSync(SyncPair pair, string localPath, IGoogleDriveService? drive, bool requirePreview = false)
     {
         if (drive is null) return DialogResult.No;
         SyncPreviewResult? preview = null;
@@ -48,6 +48,12 @@ public sealed partial class SyncItApp
         if (preview is null)
         {
             _logger.LogWarning(error, "Preview failed for pair {Id}", pair.Id);
+            if (requirePreview)
+            {
+                MessageBox.Show($"Could not build a preview ({error?.Message}).\n\nYour selection was saved. Sync is still off.",
+                    "SyncIt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return DialogResult.No;
+            }
             return MessageBox.Show($"Could not build a preview ({error?.Message}).\n\nStart syncing anyway? Files on both sides are matched by name and content; nothing is deleted on a first sync.",
                 "SyncIt", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         }

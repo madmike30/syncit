@@ -73,7 +73,7 @@ public sealed class SyncConfigFile(string path)
         Update(latest =>
         {
             var owner = SyncPairPlanner.FindForEdit(latest, pair.LocalPath);
-            if (owner is null || owner.Id != pair.Id || owner.Enabled ||
+            if (owner is null || owner.Id != pair.Id || owner.Enabled || owner.SelectedSubfolders.Count == 0 ||
                 JsonSerializer.Serialize(latest, Options) != JsonSerializer.Serialize(preview, Options))
                 throw new InvalidOperationException("Settings changed during preview. Reopen the folder and try again.");
 

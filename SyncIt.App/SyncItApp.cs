@@ -1165,7 +1165,7 @@ public sealed partial class SyncItApp : ApplicationContext
             return;
         }
 
-        using var form = new SelectFoldersForm(pair, SettingsFile, drive);
+        using var form = new SelectFoldersForm(pair, SettingsFile, drive) { RequireSelection = !pair.Enabled };
         if (form.ShowDialog() != DialogResult.OK || pair.Enabled) return;
 
         // Only the Add Folder path passes a disabled pair from a fresh disk snapshot.
@@ -1176,7 +1176,7 @@ public sealed partial class SyncItApp : ApplicationContext
             ResolveDrive(saved, preview) != drive || saved.RemoteFolderId != pair.RemoteFolderId ||
             saved.LocalPath != pair.LocalPath)
             throw new InvalidOperationException("Folder settings changed. Reopen the folder to preview it.");
-        if (ConfirmFirstSync(saved, saved.LocalPath, drive) != DialogResult.Yes) return;
+        if (ConfirmFirstSync(saved, saved.LocalPath, drive, requirePreview: true) != DialogResult.Yes) return;
         SettingsFile.EnableAfterPreview(preview, saved);
     }
 

@@ -77,7 +77,7 @@ public sealed class AccountAndLifecycleTests
         var settings = new SyncConfigFile(Path.Combine(root.Path, "settings.json"));
         var parent = new SyncPair { Id = "parent", LocalPath = @"C:\My Drive", Enabled = false,
             SelectedSubfolders = ["A"], ExcludeGlobs = ["secret/**"], CloudOnlyDriveIds = ["keep"], CloudOnlyPaths = ["archive"] };
-        var child = new SyncPair { Id = "child", LocalPath = @"C:\My Drive\A", Enabled = false };
+        var child = new SyncPair { Id = "child", LocalPath = @"C:\My Drive\A", Enabled = false, SelectedSubfolders = ["B"] };
         var config = new SyncConfig { SyncPairs = [child, parent] };
         settings.Save(config);
         var existing = SyncPairPlanner.FindForEdit(config, "c:/my drive/")!;
@@ -109,6 +109,7 @@ public sealed class AccountAndLifecycleTests
         var config = new SyncConfig { SyncPairs = [pair] };
         settings.Save(config);
         var preview = settings.Load();
+        Assert.Throws<InvalidOperationException>(() => settings.EnableAfterPreview(preview, preview.SyncPairs[0]));
         settings.Update(c => c.SyncPairs[0].SelectedSubfolders = ["new"]);
         Assert.Throws<InvalidOperationException>(() => settings.EnableAfterPreview(preview, preview.SyncPairs[0]));
         settings.Load().SyncPairs.Single().Enabled.Should().BeFalse();

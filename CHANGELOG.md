@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Require a nonempty selection and a successful preview before enabling a reopened folder. Recognize saved paths with legacy separators.
 - Choosing an existing local folder reopens its Drive subfolder picker. Disabled mappings keep their exclusions and require an explicit start after preview.
 - Recheck pause after remote ownership lookup and cancellation before creating each missing parent directory.
 - Cancel in-flight poll work on pause before folder creation, page commit and local trash processing.

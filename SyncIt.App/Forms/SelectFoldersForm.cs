@@ -27,6 +27,7 @@ public sealed class SelectFoldersForm : Form
     private bool _suppressCheckEvents;
     // A checked path can be below a branch the user has never expanded.
     private readonly HashSet<string> _unloaded;
+    internal bool RequireSelection { get; init; }
     internal IReadOnlyList<string> SavedSelection { get; private set; } = [];
 
     private const string Placeholder = "__placeholder";
@@ -37,7 +38,7 @@ public sealed class SelectFoldersForm : Form
     public SelectFoldersForm(SyncPair pair, SyncConfigFile settingsFile, IGoogleDriveService driveService)
     {
         _pair         = pair;
-        _unloaded = new(pair.SelectedSubfolders, StringComparer.OrdinalIgnoreCase);
+        _unloaded = new(pair.SelectedSubfolders.Select(s => s.Replace('\\', '/').TrimEnd('/')), StringComparer.OrdinalIgnoreCase);
         _settingsFile = settingsFile;
         _driveService = driveService;
 
@@ -351,7 +352,7 @@ public sealed class SelectFoldersForm : Form
 
         try
         {
-            if (selected.Count == 0 && _pair.SelectedSubfolders.Count != 0)
+            if (selected.Count == 0 && (RequireSelection || _pair.SelectedSubfolders.Count != 0))
                 throw new InvalidOperationException("Select at least one folder. An empty list would sync everything.");
             _settingsFile.UpdatePair(_pair, owner =>
             {
