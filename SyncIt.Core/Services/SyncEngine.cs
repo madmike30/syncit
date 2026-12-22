@@ -1487,7 +1487,7 @@ public sealed partial class SyncEngine : ISyncEngine
             if (await IsBlockedMoveAsync(pair, ev.OldRelativePath, movedBaseline.DriveFileId, ct)) return;
             // The Drive round trip may outlive the watcher event. Keep the same file
             // and parent chain stable through the optional content update and re-key.
-            using var renameParent = PinnedDirectory.Open(Path.GetDirectoryName(absolutePath)!);
+            using var renameParent = PinnedDirectory.Open(Path.GetDirectoryName(absolutePath)!, ct);
             using var renameFile = IOFile.OpenHandle(absolutePath, FileMode.Open, FileAccess.Read, FileShare.Read);
             var source = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, ev.OldRelativePath);
             if (movedBaseline.IsDeleted || ExportedFiles.IsExportOf(movedBaseline) ||
@@ -1708,7 +1708,10 @@ public sealed partial class SyncEngine : ISyncEngine
         var localAbsPath = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
 
         if (await HoldMissingTrackedAsync(file, relativePath, pair, ct)) return;
-        using var destinationParent = PinnedDirectory.Open(Path.GetDirectoryName(localAbsPath)!);
+        // State lookup is not cancellable. Recheck before creating any missing parent.
+        ct.ThrowIfCancellationRequested();
+        if (TransferBlocked()) return;
+        using var destinationParent = PinnedDirectory.Open(Path.GetDirectoryName(localAbsPath)!, ct);
 
         // A pre-upgrade remote ID alone is not evidence that SyncIt wrote this file.
         var trackedRemote = file.Id is null ? null :
@@ -2317,7 +2320,7 @@ public sealed partial class SyncEngine : ISyncEngine
         if (isFolder)
         {
             var folderLocalPath = PathHelper.ToAbsolute(pair.LocalPath, relativePath);
-            using var folder = PinnedDirectory.Open(folderLocalPath);
+            using var folder = PinnedDirectory.Open(folderLocalPath, ct);
             await RememberFolderAsync(pair, relativePath);
             await SetOverlayAsync(relativePath, OverlaySyncState.Synced, ct);
             LogActivity(ActivityType.FolderCreated, relativePath, details: "Remote folder synced locally");

@@ -56,7 +56,7 @@ public sealed class AtomicFileWriter
         if (beforeCreate != null && overwrite) throw new ArgumentException("Guarded writes must be create-only.");
         var tempPath = targetPath + $".syncit-tmp-{Guid.NewGuid():N}";
 
-        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(targetPath)!);
+        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(targetPath)!, ct);
         try
         {
 

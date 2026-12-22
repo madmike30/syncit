@@ -9,7 +9,7 @@ internal sealed class PinnedDirectory : IDisposable
 {
     private readonly List<SafeFileHandle> _handles = new();
 
-    internal static PinnedDirectory Open(string path)
+    internal static PinnedDirectory Open(string path, CancellationToken ct = default)
     {
         var pinned = new PinnedDirectory();
         try
@@ -19,7 +19,11 @@ internal sealed class PinnedDirectory : IDisposable
             foreach (var part in full[current.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
             {
                 current = Path.Combine(current, part);
-                if (!Directory.Exists(current)) Directory.CreateDirectory(current);
+                if (!Directory.Exists(current))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Directory.CreateDirectory(current);
+                }
                 const uint readAttributes = 0x80, openExisting = 3, backupSemantics = 0x02000000;
                 var handle = VerifiedFileMove.CreateFileW(current, readAttributes, FileShare.ReadWrite,
                     IntPtr.Zero, openExisting, backupSemantics, IntPtr.Zero);
@@ -105,8 +109,8 @@ internal static class VerifiedFileMove
         if (!string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase)) return null;
 
         var destination = Path.GetFullPath(destinationPath());
-        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(destination)!);
-        using var staging = protectedPath is null ? null : PinnedDirectory.Open(Path.GetDirectoryName(protectedPath)!);
+        using var parent = PinnedDirectory.Open(Path.GetDirectoryName(destination)!, ct);
+        using var staging = protectedPath is null ? null : PinnedDirectory.Open(Path.GetDirectoryName(protectedPath)!, ct);
         // Verify remote state after hashing while still holding this exact file.
         if (beforeCommit != null && (!await beforeCommit() || !MatchesPath(handle, path))) return null;
         ct.ThrowIfCancellationRequested();

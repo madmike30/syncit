@@ -89,6 +89,32 @@ public sealed class SyncEngineTests : IAsyncLifetime
         _mockStateStore.VerifyNoOtherCalls();
     }
 
+    [Fact]
+    public async Task PauseDuringBaselineLookup_LeavesNestedParentAndCursorUntouched()
+    {
+        using var root = new TempDirectory();
+        _pair.LocalPath = root.Path;
+        const string path = "missing/child/incoming.txt";
+        var file = new Google.Apis.Drive.v3.Data.File { Id = "id", Name = "incoming.txt", MimeType = "text/plain" };
+        _mockGlobFilter.Setup(f => f.IsIncluded(path, _pair)).Returns(true);
+        _mockStateStore.Setup(s => s.GetPageTokenAsync(_pair.Id)).ReturnsAsync("before");
+        _mockDrive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((IReadOnlyList<Google.Apis.Drive.v3.Data.Change>)[new() { FileId = file.Id, File = file }], "after"));
+        _mockDrive.Setup(d => d.GetRelativePathAsync(file.Id, _pair.RemoteFolderId, It.IsAny<CancellationToken>())).ReturnsAsync(path);
+        var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reply = new TaskCompletionSource<FileRecord?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mockStateStore.Setup(s => s.GetRecordByDriveFileIdAsync(_pair.Id, SyncSide.Remote, file.Id))
+            .Callback(() => lookup.TrySetResult()).Returns(reply.Task);
+
+        var poll = _engine.TriggerSyncAsync(default);
+        await lookup.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        _engine.Pause();
+        reply.SetResult(null);
+        await poll.WaitAsync(TimeSpan.FromSeconds(5));
+        Directory.Exists(Path.Combine(root.Path, "missing")).Should().BeFalse();
+        _mockStateStore.Verify(s => s.SavePageTokenAsync(_pair.Id, It.IsAny<string>()), Times.Never);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
