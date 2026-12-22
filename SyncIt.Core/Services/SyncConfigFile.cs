@@ -29,7 +29,9 @@ public sealed class SyncConfigFile(string path)
     {
         lock (_gate)
         {
-            var current = Read();
+            // Use the same sharing mode as the watcher while the editor still has the file open.
+            var current = JsonSerializer.Deserialize<SyncConfig>(ConfigWatcher.ReadShared(path), Options)
+                ?? throw new InvalidDataException("Cannot reload sync settings.");
             return IsQuietSnapshot(current) ? null : current;
         }
     }

@@ -226,12 +226,14 @@ public sealed partial class SyncItApp : ApplicationContext
 
             // Config hot-reload: created before the engines start so its content baseline is the config
             // that was loaded; edits made while engines start are applied as soon as it is started below.
-            _configWatcher = new ConfigWatcher(ConfigPath, _config, CreateLogger<ConfigWatcher>());
+            var watcher = new ConfigWatcher(ConfigPath, _config, CreateLogger<ConfigWatcher>());
+            _configWatcher = watcher;
+            bool restartIncomplete = false; // accessed inside the lifecycle gate
 
             // Start engines
             await StartEnginesAsync(driveService, globFilter, atomicWriter, ct);
 
-            _configWatcher.ConfigReloaded += snapshot =>
+            watcher.ConfigReloaded += snapshot =>
             {
                 // Account switch / disconnect restart engines themselves; a second restart from the
                 // file watcher is what created two engines for one folder in 1.1.0.
@@ -242,11 +244,15 @@ public sealed partial class SyncItApp : ApplicationContext
                     {
                         await _lifecycle.ReloadAsync(SettingsFile, async newConfig =>
                         {
-                            if (_suppressConfigReload) return;
-                            var plan = ConfigDiff.Plan(_config, newConfig);
+                            if (_suppressConfigReload || _configWatcher != watcher) return;
+                            // A partially applied restart may already have assigned _config.
+                            // Rebuild on retry even if the next diff would otherwise be empty.
+                            var plan = restartIncomplete ? new ReloadPlan { RestartAll = true } : ConfigDiff.Plan(_config, newConfig);
+                            restartIncomplete = true;
                             if (!plan.RestartAll)
                             {
                                 await ApplyPartialReloadAsync(newConfig, plan, driveService);
+                                restartIncomplete = false;
                                 return;
                             }
                             _logger.LogInformation("Config reloaded — restarting engines...");
@@ -287,11 +293,13 @@ public sealed partial class SyncItApp : ApplicationContext
                             var currentDrive = _driveService as GoogleDriveService ?? driveService;
                             await StartEnginesCoreAsync(currentDrive, reloadGlobFilter, new AtomicFileWriter(CreateLogger<AtomicFileWriter>()), liveCt);
                             LogAccountsReady();
+                            restartIncomplete = false;
                         });
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogError(ex, "Failed to restart engines after config reload.");
+                        watcher.RetryOnNextCheck();
+                        _logger.LogError(ex, "Failed to restart engines after config reload. Retrying on the next check.");
                     }
                 });
             };

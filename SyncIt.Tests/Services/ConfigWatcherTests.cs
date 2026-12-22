@@ -35,6 +35,52 @@ public sealed class ConfigWatcherTests : IDisposable
     }
 
     [Fact]
+    public async Task DisableIsAppliedWhileEditorStillOwnsWriteHandle()
+    {
+        using var w = Create();
+        var gate = new SyncIt.Core.Helpers.EngineLifecycleGate();
+        var file = new SyncConfigFile(ConfigFile);
+        bool enabled = true;
+        Task? worker = null;
+        w.ConfigReloaded += _ => worker = gate.ReloadAsync(file, latest =>
+        {
+            enabled = latest.SyncPairs.Single().Enabled;
+            return Task.CompletedTask;
+        });
+        using var editor = new FileStream(ConfigFile, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        System.Text.Json.JsonSerializer.Serialize(editor, new SyncConfig { SyncPairs = [new SyncPair { Enabled = false }] });
+        editor.Flush(true);
+        w.TryReload().Should().BeTrue();
+        await worker!;
+        enabled.Should().BeFalse();
+        w.TryReload().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task FailedApplicationRedeliversUnchangedSettingsOnce()
+    {
+        using var w = Create();
+        var gate = new SyncIt.Core.Helpers.EngineLifecycleGate();
+        var file = new SyncConfigFile(ConfigFile);
+        int calls = 0;
+        Task? worker = null;
+        w.ConfigReloaded += _ => worker = gate.ReloadAsync(file, latest =>
+        {
+            latest.PollIntervalSeconds.Should().Be(42);
+            if (++calls == 1) throw new IOException("Transient failure");
+            return Task.CompletedTask;
+        });
+        File.WriteAllText(ConfigFile, Json(42));
+        w.TryReload().Should().BeTrue();
+        await Assert.ThrowsAsync<IOException>(() => worker!);
+        w.RetryOnNextCheck();
+        w.TryReload().Should().BeTrue();
+        await worker!;
+        w.TryReload().Should().BeFalse();
+        calls.Should().Be(2);
+    }
+
+    [Fact]
     public void SameContent_IsIgnored_ChangedContent_ReloadsOnce()
     {
         using var w = Create();

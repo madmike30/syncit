@@ -126,14 +126,21 @@ public sealed class ConfigWatcher : IConfigWatcher
             }
             catch (Exception ex)
             {
-                // Hash not recorded: a half-written file gets another try once the write completes.
+                _lastHash = null;
                 _logger.LogWarning(ex, "Failed to reload config — keeping previous config.");
                 return false;
             }
         }
     }
 
-    private static string ReadShared(string path)
+    // A watcher notification only records observation. If its asynchronous
+    // application failed, the periodic check must deliver unchanged bytes again.
+    public void RetryOnNextCheck()
+    {
+        lock (_reloadLock) _lastHash = null;
+    }
+
+    internal static string ReadShared(string path)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var sr = new StreamReader(fs);
