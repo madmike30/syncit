@@ -438,6 +438,36 @@ public sealed class FileStateStore : IFileStateStore
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    // Seed unbound legacy state only. An ignored or disabled entry must never
+    // invalidate another pair's history. Only an engine starting a pair can rebind it.
+    public async Task SeedLegacyScopesAsync(IReadOnlyList<SyncPair> pairs, CancellationToken ct)
+    {
+        var candidates = SyncPairPlanner.EnabledUnique(pairs);
+        foreach (var group in pairs.GroupBy(p => p.Id, StringComparer.OrdinalIgnoreCase))
+            if (group.Count() == 1 && !group.First().Enabled) candidates.Add(group.First());
+
+        await using var conn = await OpenAsync();
+        using var tx = conn.BeginTransaction();
+        foreach (var pair in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(pair.Id) || string.IsNullOrWhiteSpace(pair.LocalPath)) continue;
+            string scope;
+            try { scope = Safety.DeletionJournal.ScopeKey(pair); }
+            catch (Exception ex) when (!pair.Enabled && ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                _logger.LogWarning("Skipping invalid disabled folder during scope migration.");
+                continue;
+            }
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "INSERT OR IGNORE INTO applied_scopes(pair,scope) VALUES(@p,@scope)";
+            cmd.Parameters.AddWithValue("@p", pair.Id);
+            cmd.Parameters.AddWithValue("@scope", scope);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        tx.Commit();
+    }
+
     public async Task BindPairAsync(SyncPair pair, CancellationToken ct)
     {
         var scope = Safety.DeletionJournal.ScopeKey(pair);

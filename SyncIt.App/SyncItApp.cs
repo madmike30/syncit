@@ -190,11 +190,10 @@ public sealed partial class SyncItApp : ApplicationContext
             }
 
             // Bind the pre-upgrade state before any settings edits, including disabled pairs.
-            using (var startupStore = CreateStateStore())
+            using (var startupStore = new FileStateStore(_config.StateDbPath, CreateLogger<FileStateStore>()))
             {
                 await startupStore.InitializeAsync(ct);
-                foreach (var pair in _config.SyncPairs)
-                    await startupStore.BindPairAsync(pair, ct);
+                await startupStore.SeedLegacyScopesAsync(_config.SyncPairs, ct);
             }
 
             var driveService = await InitializeAccountsAsync(ct)

@@ -21,6 +21,34 @@ public sealed class FileStateStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task StartupSeeding_DuplicateAndDisabledEntriesCannotEraseActiveHistory()
+    {
+        using var root = new TempDirectory();
+        var active = new SyncPair { Id = "active", LocalPath = root.Path };
+        var ignored = new SyncPair { Id = active.Id, LocalPath = Path.Combine(root.Path, "ignored") };
+        var disabled = new SyncPair { Id = "disabled", LocalPath = root.Path, Enabled = false };
+        SyncPair[] entries = [new() { Id = active.Id, Enabled = false, LocalPath = "other" },
+            active, ignored, disabled, new() { Id = "blank", Enabled = false }];
+        await _store.SavePageTokenAsync(active.Id, "active-token");
+        await _store.SavePageTokenAsync(disabled.Id, "disabled-token");
+        await _store.UpsertRecordAsync(new FileRecord { SyncPairId = active.Id, RelativePath = "held.txt",
+            Side = SyncSide.Remote, DriveFileId = "held-id" });
+        for (int i = 0; i < 2; i++)
+        {
+            await _store.SeedLegacyScopesAsync(entries, default);
+            await _store.BindPairAsync(active, default);
+            (await _store.GetPageTokenAsync(active.Id)).Should().Be("active-token");
+            (await _store.GetRecordAsync(active.Id, SyncSide.Remote, "held.txt"))!.DriveFileId.Should().Be("held-id");
+        }
+        disabled.RemoteFolderId = "changed";
+        await _store.SeedLegacyScopesAsync(entries, default);
+        (await _store.GetPageTokenAsync(disabled.Id)).Should().Be("disabled-token");
+        disabled.Enabled = true;
+        await _store.BindPairAsync(disabled, default);
+        (await _store.GetPageTokenAsync(disabled.Id)).Should().BeNull();
+    }
+
+    [Fact]
     public async Task AppliedScopeSurvivesRestart_AdoptsLegacyOnceAndResetsChangedRemote()
     {
         using var root = new TempDirectory();
