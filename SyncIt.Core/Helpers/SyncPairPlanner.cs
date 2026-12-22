@@ -36,6 +36,9 @@ public static class SyncPairPlanner
         return owners;
     }
 
+    public static SyncPair? Owner(SyncConfig config, string pairId) =>
+        StateOwners(config.SyncPairs).SingleOrDefault(p => p.Id == pairId);
+
     public static string NormalizeFolder(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;

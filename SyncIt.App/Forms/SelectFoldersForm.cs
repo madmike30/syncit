@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 using SyncIt.Core.Services;
 
@@ -357,10 +356,11 @@ public sealed class SelectFoldersForm : Form
 
         try
         {
-            _settingsFile.Update(c => SyncPairPlanner.StateOwners(c.SyncPairs).Single(p => p.Id == _pair.Id).SelectedSubfolders = selected);
+            _settingsFile.UpdatePair(_pair, owner => owner.SelectedSubfolders = selected);
         }
         catch (Exception ex)
         {
+            DialogResult = DialogResult.Abort;
             MessageBox.Show(
                 $"Failed to save folder selection:\n{ex.Message}",
                 "SyncIt",

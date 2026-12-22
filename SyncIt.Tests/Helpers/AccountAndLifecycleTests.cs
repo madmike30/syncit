@@ -71,6 +71,35 @@ public sealed class AccountAndLifecycleTests
     }
 
     [Fact]
+    public void DashboardEditsUseActiveOwnerAndRejectReplacedScope()
+    {
+        using var root = new TempDirectory();
+        var settings = new SyncConfigFile(Path.Combine(root.Path, "settings.json"));
+        var ignored = new SyncPair { Id = "same", LocalPath = "B", AccountId = "other", Enabled = false };
+        var active = new SyncPair { Id = "same", LocalPath = "A", AccountId = "mine" };
+        var config = new SyncConfig { SyncPairs = [ignored, active] };
+        settings.Save(config);
+        SyncPairPlanner.Owner(config, active.Id).Should().BeSameAs(active);
+        Action<SyncPair> select = p => p.SelectedSubfolders = ["chosen"];
+        Assert.Throws<InvalidOperationException>(() => settings.UpdatePair(ignored, select));
+        settings.Keep(config, active, ["old-name"], default, ["old-id"]);
+        settings.UpdatePair(active, select);
+        settings.UpdatePair(active, p => p.Paused = true);
+        settings.Load().SyncPairs[1].KeepsDriveItem("old-id").Should().BeTrue();
+        settings.UpdatePair(active, p => p.LocalPath = "C");
+        Assert.Throws<InvalidOperationException>(() => settings.UpdatePair(active, p => p.SelectedSubfolders.Clear()));
+        var saved = settings.Load();
+        saved.SyncPairs[0].SelectedSubfolders.Should().BeEmpty();
+        saved.SyncPairs[0].LocalPath.Should().Be("B");
+        saved.SyncPairs[0].Paused.Should().BeFalse();
+        saved.SyncPairs[1].SelectedSubfolders.Should().Equal("chosen");
+        saved.SyncPairs[1].Paused.Should().BeTrue();
+        saved.SyncPairs[1].LocalPath.Should().Be("C");
+        saved.SyncPairs[1].CloudOnlyPaths.Should().BeEmpty();
+        saved.SyncPairs[1].CloudOnlyDriveIds.Should().BeEmpty();
+    }
+
+    [Fact]
     public void EnabledUnique_DropsDuplicatePairIdsAndFolders()
     {
         var pairs = new List<SyncPair>

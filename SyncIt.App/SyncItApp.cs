@@ -361,9 +361,11 @@ public sealed partial class SyncItApp : ApplicationContext
     }
 
     /// <summary>Drive service for a pair (its account + shared drive), or null if that account is not signed in.</summary>
-    private GoogleDriveService? ResolveDrive(SyncPair pair)
+    private GoogleDriveService? ResolveDrive(SyncPair pair, SyncConfig? snapshot = null)
     {
-        var account = AccountRegistry.ForPair(_config, pair);
+        var config = snapshot ?? _config;
+        var account = AccountRegistry.ForPair(config, pair);
+        if (pair.AccountId is { Length: > 0 } && account?.Id != pair.AccountId) return null;
         if (account is null) return null;
         lock (_drivesLock)
         {
@@ -371,7 +373,7 @@ public sealed partial class SyncItApp : ApplicationContext
             var key = account.Id + "|" + (pair.SharedDriveId ?? "");
             if (!_pairDrives.TryGetValue(key, out var drive))
             {
-                drive = new GoogleDriveService(credential, CreateLogger<GoogleDriveService>(), _config, pair.SharedDriveId);
+                drive = new GoogleDriveService(credential, CreateLogger<GoogleDriveService>(), config, pair.SharedDriveId);
                 _pairDrives[key] = drive;
             }
             return drive;
@@ -837,7 +839,7 @@ public sealed partial class SyncItApp : ApplicationContext
         var pairStatuses = engines.Select(e => e.GetStatus()).ToList();
         foreach (var ps in pairStatuses)
         {
-            var cfgPair = _config.SyncPairs.FirstOrDefault(p => p.Id == ps.SyncPairId);
+            var cfgPair = SyncPairPlanner.Owner(_config, ps.SyncPairId);
             if (cfgPair is null) continue;
             var acc = AccountRegistry.ForPair(_config, cfgPair);
             ps.AccountEmail   = AccountColors.Label(_config, cfgPair);
@@ -1100,7 +1102,7 @@ public sealed partial class SyncItApp : ApplicationContext
 
     private void ChangeSyncFolder(string pairId)
     {
-        var pair = _config.SyncPairs.FirstOrDefault(p => p.Id == pairId);
+        var pair = SyncPairPlanner.Owner(_config, pairId);
         if (pair is null)
         {
             _logger.LogWarning("ChangeSyncFolder: pair '{PairId}' not found in config.", pairId);
@@ -1134,16 +1136,7 @@ public sealed partial class SyncItApp : ApplicationContext
         // Update config file
         try
         {
-            var json   = File.ReadAllText(ConfigPath);
-            var config = JsonSerializer.Deserialize<SyncConfig>(json, JsonOpts);
-            if (config is null) return;
-
-            var cfgPair = config.SyncPairs.FirstOrDefault(p => p.Id == pairId);
-            if (cfgPair is null) return;
-
-            cfgPair.LocalPath = selectedPath;
-
-            SettingsFile.Save(config);
+            SettingsFile.UpdatePair(pair, owner => owner.LocalPath = selectedPath);
 
             MessageBox.Show(
                 $"Sync folder changed to:\n{selectedPath}\n\nSyncIt will restart the sync engine to apply.",
@@ -1158,17 +1151,17 @@ public sealed partial class SyncItApp : ApplicationContext
 
     private void SelectSubfolders(string pairId)
     {
-        if (_driveService is null)
+        var config = _config;
+        var pair = SyncPairPlanner.Owner(config, pairId);
+        if (pair is null) return;
+        if (ResolveDrive(pair, config) is not { } drive)
         {
-            MessageBox.Show("Not connected to Google Drive yet.", "SyncIt",
+            MessageBox.Show("This folder's Google account is not connected.", "SyncIt",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
-        var pair = _config.SyncPairs.FirstOrDefault(p => p.Id == pairId);
-        if (pair is null) return;
-
-        using var form = new SelectFoldersForm(pair, SettingsFile, _driveService);
+        using var form = new SelectFoldersForm(pair, SettingsFile, drive);
         form.ShowDialog();
     }
 
@@ -1343,14 +1336,14 @@ public sealed partial class SyncItApp : ApplicationContext
                 AccountRegistry.ApplyLocation(pair, picker.AccountId, picker.SharedDrive);
                 if (picker.FolderPath is { } folderPath)
                 {
-                    var targetDrive = ResolveDrive(pair) ?? _driveService;
+                    var targetDrive = ResolveDrive(pair, config);
                     if (targetDrive is null) return;
                     var folderId = Task.Run(() => targetDrive.EnsureFolderPathAsync(pair.RemoteFolderId, folderPath)).GetAwaiter().GetResult();
                     AccountRegistry.ApplyRemoteFolder(pair, folderId, folderPath);
                     _logger.LogInformation("New pair {Id} targets {Remote}.", pair.Id, pair.RemoteFolderName);
                 }
             }
-            var pickerDrive = ResolveDrive(pair) ?? _driveService;
+            var pickerDrive = ResolveDrive(pair, config) ?? throw new InvalidOperationException("The selected account is not connected.");
             RemovableDrives.Bind(pair, SyncEngine.Volumes);
             if (pair.VolumeSerial is not null)
                 _logger.LogInformation("Pair {Id} is on a separate disk (volume {Serial}); it syncs only while that disk is connected.", pair.Id, pair.VolumeSerial);
@@ -1361,12 +1354,12 @@ public sealed partial class SyncItApp : ApplicationContext
                 SettingsFile.Save(config);
 
                 using (var form = new SelectFoldersForm(pair, SettingsFile, pickerDrive))
-                    form.ShowDialog();
+                    if (form.ShowDialog() != DialogResult.OK) return;
 
                 var start = ConfirmFirstSync(pair, selectedPath, pickerDrive);
 
                 config = JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(ConfigPath), JsonOpts) ?? config;
-                var saved = config.SyncPairs.FirstOrDefault(p => p.Id == pair.Id);
+                var saved = SyncPairPlanner.Owner(config, pair.Id);
                 if (saved is not null) saved.Enabled = start == DialogResult.Yes;
                 SettingsFile.Save(config);
             }
@@ -1817,18 +1810,21 @@ public sealed partial class SyncItApp : ApplicationContext
 
     private string? PairAccountLabel(string pairId)
     {
-        var pair = _config.SyncPairs.FirstOrDefault(p => p.Id == pairId);
-        return pair is null ? null : AccountColors.Label(_config, pair);
+        var config = _config;
+        var pair = SyncPairPlanner.Owner(config, pairId);
+        return pair is null ? null : AccountColors.Label(config, pair);
     }
 
     // Per-pair and per-account pause (saved in syncit.json; the config watcher restarts engines).
     private void TogglePairPause(string pairId)
     {
-        var cfg = LoadConfigFromDisk();
-        var pair = cfg.SyncPairs.FirstOrDefault(p => p.Id == pairId);
+        var pair = SyncPairPlanner.Owner(_config, pairId);
         if (pair is null) return;
-        pair.Paused = !pair.Paused;
-        SettingsFile.Save(cfg);
+        try { SettingsFile.UpdatePair(pair, owner => owner.Paused = !owner.Paused); }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Could not change pause state. {ex.Message}", "SyncIt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private SyncConfig LoadConfigFromDisk() => File.Exists(ConfigPath)

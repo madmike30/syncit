@@ -53,6 +53,22 @@ public sealed class SyncConfigFile(string path)
         }
     }
 
+    // A modal picker may still be open when the account, remote or local root changes.
+    public void UpdatePair(SyncPair expected, Action<SyncPair> apply) =>
+        Update(latest =>
+        {
+            var owner = SyncPairPlanner.Owner(latest, expected.Id);
+            if (owner == null || !SameScope(owner, expected) || owner.Enabled != expected.Enabled)
+                throw new InvalidOperationException("The sync folder changed. Reopen its settings.");
+            apply(owner);
+            if (!SameScope(owner, expected))
+            {
+                // Match Save when the owner chooses a different local root.
+                owner.CloudOnlyPaths = [];
+                owner.CloudOnlyDriveIds = [];
+            }
+        });
+
     private static bool SameScope(SyncPair saved, SyncPair pair) =>
         saved.AccountId == pair.AccountId && saved.SharedDriveId == pair.SharedDriveId &&
         saved.RemoteFolderId == pair.RemoteFolderId &&
