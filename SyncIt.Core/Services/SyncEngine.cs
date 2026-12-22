@@ -1442,19 +1442,14 @@ public sealed partial class SyncEngine : ISyncEngine
                     await ReportCollisionAsync(pair, ev.RelativePath, "Both copies changed during rename. Review both files manually.");
                 return;
             }
+            // A deferred upload must still compare both sides against the last shared content.
+            source.RelativePath = ev.RelativePath;
+            var unchanged = movedLocal is not null && string.Equals(movedLocal.ContentHash,
+                moved.Md5Checksum ?? movedBaseline.ContentHash, StringComparison.OrdinalIgnoreCase);
+            await _stateStore.UpsertRecordAsync(unchanged ? movedLocal! : source);
             await _stateStore.UpsertRecordAsync(BuildRemoteRecord(pair.Id, ev.RelativePath, moved));
-            if (movedLocal is not null)
-            {
-                if (!string.Equals(movedLocal.ContentHash, moved.Md5Checksum ?? movedBaseline.ContentHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    // Content also changed while renaming (e.g. save-as over): update in place.
-                    await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, moved.Id, watcher: ev with { Kind = ChangeKind.Modified });
-                }
-                else
-                {
-                    await _stateStore.UpsertRecordAsync(movedLocal);
-                }
-            }
+            if (movedLocal is not null && !unchanged)
+                await UploadLocalFileAsync(absolutePath, ev.RelativePath, pair, ct, moved.Id, watcher: ev with { Kind = ChangeKind.Modified });
             await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
             LogActivity(ActivityType.Renamed, ev.RelativePath, details: $"Renamed from {ev.OldRelativePath}");
             _logger.LogInformation("Renamed on Drive: '{Old}' → '{New}'", ev.OldRelativePath, ev.RelativePath);

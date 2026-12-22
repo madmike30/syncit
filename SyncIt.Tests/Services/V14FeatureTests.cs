@@ -256,7 +256,7 @@ public sealed class V14FeatureTests
         glob.Setup(g => g.IsIncluded(It.IsAny<string>(), It.IsAny<SyncPair>())).Returns(true);
         var journal = await TestHelpers.CreateInMemoryDeletionJournalAsync();
         var safety = new DeletionSafetyValidator(config, store, journal, NullLogger<DeletionSafetyValidator>.Instance);
-        var engine = new SyncEngine(pair, config, drive.Object, store, new Mock<IConflictResolver>().Object, del.Object,
+        var engine = new SyncEngine(pair, config, drive.Object, store, new ConflictResolver(NullLogger<ConflictResolver>.Instance), del.Object,
             filter ?? glob.Object, new ChangeQueue(), safety, new AtomicFileWriter(NullLogger<AtomicFileWriter>.Instance),
             NullLogger<SyncEngine>.Instance, activityLog: activity);
         return new H(engine, drive, store, del, pair, config);
@@ -1260,6 +1260,54 @@ public sealed class V14FeatureTests
         await Invoke(h.Engine, "HandleLocalDeleteAsync", new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Deleted, RelativePath = "SyncIt-Test" }, h.Pair, CancellationToken.None);
         h.Del.Verify(d => d.SubmitAsync(h.Pair, It.IsAny<IReadOnlyList<DeletionRecord>>(),
             It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Rename_DeferredUploadChecksForInterveningDriveEdit()
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path, p => p.ConflictPolicy.Resolution = ConflictResolution.PreferRemote);
+        var path = Path.Combine(root.Path, "new.txt");
+        File.WriteAllText(path, "same");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        var hash = await HashHelper.ComputeMd5Async(path);
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Remote,
+            RelativePath = "old.txt", DriveFileId = "id", ContentHash = hash });
+        await h.Store.UpsertRecordAsync(new FileRecord { SyncPairId = h.Pair.Id, Side = SyncSide.Local,
+            RelativePath = "old.txt", LocalIdentity = VerifiedFileMove.ReadIdentity(path), ContentHash = hash });
+        File.AppendAllText(path, " local edit");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        var paused = false;
+        h.Del.SetupGet(d => d.FrozenCount).Returns(() => paused ? 1 : 0);
+        h.Drive.Setup(d => d.MoveFileAsync("id", "new.txt", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .Callback(() => paused = true)
+            .ReturnsAsync(new DriveFile { Id = "id", Name = "new.txt", Md5Checksum = hash, HeadRevisionId = "r1" });
+        var rename = new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Renamed,
+            RelativePath = "new.txt", OldRelativePath = "old.txt" };
+        await Invoke(h.Engine, "HandleLocalChangeAsync", rename, h.Pair, CancellationToken.None);
+        paused.Should().BeTrue();
+        var saved = await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Local, "new.txt");
+        saved.Should().NotBeNull();
+        saved!.ContentHash.Should().Be(hash);
+        h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain",
+                Md5Checksum = "22af645d1859cb5ca6da0c484f1f37ea", HeadRevisionId = "r2" });
+        h.Drive.Setup(d => d.DownloadFileAsync("id", It.IsAny<Stream>(), It.IsAny<IProgress<long>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, Stream, IProgress<long>, CancellationToken>((_, stream, _, _) => stream.Write("new"u8))
+            .Returns(Task.CompletedTask);
+        paused = false;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var queue = (IChangeQueue)typeof(SyncEngine).GetField("_changeQueue", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(h.Engine)!;
+        await foreach (var retry in queue.ReadAllAsync(timeout.Token))
+        {
+            retry.Kind.Should().Be(ChangeKind.Modified);
+            await Invoke(h.Engine, "HandleLocalChangeAsync", retry, h.Pair, timeout.Token);
+            break;
+        }
+        File.ReadAllText(path).Should().Be("new");
+        h.Drive.Verify(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        h.Drive.Invocations.Should().NotContain(i => i.Method.Name == "UpdateFileAsync");
+        await h.Engine.DisposeAsync();
     }
 
     [Theory]

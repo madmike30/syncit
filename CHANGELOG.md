@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Preserve the last shared content on rename so a paused upload checks for newer Drive edits when it resumes.
 - Open dashboard actions on the active folder and its own Drive connection. Reject changes from a picker opened for a previous scope.
 - Use the active pair for settings, scope comparisons and review decisions when duplicate entries share its ID.
 - Seed legacy state without invalidating history for disabled, incomplete or duplicate pair entries.
