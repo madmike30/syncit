@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Choosing an existing local folder reopens its Drive subfolder picker. Disabled mappings keep their exclusions and require an explicit start after preview.
 - Recheck pause after remote ownership lookup and cancellation before creating each missing parent directory.
 - Cancel in-flight poll work on pause before folder creation, page commit and local trash processing.
 - Respect pauses during startup validation and inventory, retain per-account and pair pauses on global resume, and wake failed startups on reconnect.

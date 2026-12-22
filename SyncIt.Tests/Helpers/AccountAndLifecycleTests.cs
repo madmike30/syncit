@@ -71,6 +71,52 @@ public sealed class AccountAndLifecycleTests
     }
 
     [Fact]
+    public void ReopenDisabledFolder_PreservesExclusionsAndRequiresSeparateStart()
+    {
+        using var root = new TempDirectory();
+        var settings = new SyncConfigFile(Path.Combine(root.Path, "settings.json"));
+        var parent = new SyncPair { Id = "parent", LocalPath = @"C:\My Drive", Enabled = false,
+            SelectedSubfolders = ["A"], ExcludeGlobs = ["secret/**"], CloudOnlyDriveIds = ["keep"], CloudOnlyPaths = ["archive"] };
+        var child = new SyncPair { Id = "child", LocalPath = @"C:\My Drive\A", Enabled = false };
+        var config = new SyncConfig { SyncPairs = [child, parent] };
+        settings.Save(config);
+        var existing = SyncPairPlanner.FindForEdit(config, "c:/my drive/")!;
+        existing.Should().BeSameAs(parent);
+        SyncPairPlanner.FindForEdit(config, "c:/other").Should().BeNull();
+        settings.UpdatePair(existing, p => p.SelectedSubfolders = ["A", "B/child"]);
+        var preview = settings.Load();
+        preview.SyncPairs.Should().OnlyContain(p => !p.Enabled);
+        settings.EnableAfterPreview(preview, preview.SyncPairs[1]);
+        var result = settings.Load();
+        result.SyncPairs.Should().HaveCount(2);
+        result.SyncPairs[0].Enabled.Should().BeFalse();
+        var saved = result.SyncPairs[1];
+        saved.Enabled.Should().BeTrue();
+        saved.SelectedSubfolders.Should().Equal("A", "B/child");
+        saved.ExcludeGlobs.Should().Equal("secret/**");
+        saved.CloudOnlyDriveIds.Should().Equal("keep");
+        saved.CloudOnlyPaths.Should().Equal("archive");
+        ConfigDiff.Plan(preview, result).RestartAll.Should().BeTrue();
+        Assert.Throws<InvalidOperationException>(() => settings.EnableAfterPreview(result, result.SyncPairs[0]));
+    }
+
+    [Fact]
+    public void ReopenDisabledFolder_RejectsAmbiguousPathAndStalePreview()
+    {
+        using var root = new TempDirectory();
+        var settings = new SyncConfigFile(Path.Combine(root.Path, "settings.json"));
+        var pair = new SyncPair { Id = "a", LocalPath = "A", Enabled = false };
+        var config = new SyncConfig { SyncPairs = [pair] };
+        settings.Save(config);
+        var preview = settings.Load();
+        settings.Update(c => c.SyncPairs[0].SelectedSubfolders = ["new"]);
+        Assert.Throws<InvalidOperationException>(() => settings.EnableAfterPreview(preview, preview.SyncPairs[0]));
+        settings.Load().SyncPairs.Single().Enabled.Should().BeFalse();
+        config.SyncPairs.Add(new SyncPair { Id = "b", LocalPath = "a", Enabled = false });
+        Assert.Throws<InvalidOperationException>(() => SyncPairPlanner.FindForEdit(config, "A"));
+    }
+
+    [Fact]
     public void DashboardEditsUseActiveOwnerAndRejectReplacedScope()
     {
         using var root = new TempDirectory();

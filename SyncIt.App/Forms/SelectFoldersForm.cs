@@ -25,6 +25,9 @@ public sealed class SelectFoldersForm : Form
 
     // Prevents recursive AfterCheck cascades
     private bool _suppressCheckEvents;
+    // A checked path can be below a branch the user has never expanded.
+    private readonly HashSet<string> _unloaded;
+    internal IReadOnlyList<string> SavedSelection { get; private set; } = [];
 
     private const string Placeholder = "__placeholder";
 
@@ -34,6 +37,7 @@ public sealed class SelectFoldersForm : Form
     public SelectFoldersForm(SyncPair pair, SyncConfigFile settingsFile, IGoogleDriveService driveService)
     {
         _pair         = pair;
+        _unloaded = new(pair.SelectedSubfolders, StringComparer.OrdinalIgnoreCase);
         _settingsFile = settingsFile;
         _driveService = driveService;
 
@@ -204,7 +208,7 @@ public sealed class SelectFoldersForm : Form
                 node.Nodes.Add(new TreeNode("Loading...") { Tag = Placeholder });
 
                 // Pre-check if this folder is in SelectedSubfolders
-                node.Checked = IsPathSelected(folder.RelativePath);
+                node.Checked = _unloaded.Remove(folder.RelativePath);
 
                 _tree.Nodes.Add(node);
             }
@@ -257,7 +261,7 @@ public sealed class SelectFoldersForm : Form
                         var childNode = new TreeNode(child.Name)
                         {
                             Tag     = new FolderTag(child.RelativePath, child.DriveId),
-                            Checked = e.Node.Checked || IsPathSelected(child.RelativePath),
+                            Checked = _unloaded.Remove(child.RelativePath) || e.Node.Checked,
                         };
                         childNode.Nodes.Add(new TreeNode("Loading...") { Tag = Placeholder });
                         e.Node.Nodes.Add(childNode);
@@ -277,22 +281,6 @@ public sealed class SelectFoldersForm : Form
     }
 
     // -------------------------------------------------------------------------
-    // Check helpers
-    // -------------------------------------------------------------------------
-
-    private bool IsPathSelected(string relativePath)
-    {
-        foreach (var sf in _pair.SelectedSubfolders)
-        {
-            var prefix = sf.TrimEnd('/');
-            if (relativePath.Equals(prefix, StringComparison.OrdinalIgnoreCase) ||
-                relativePath.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
-
-    // -------------------------------------------------------------------------
     // TreeView check cascading
     // -------------------------------------------------------------------------
 
@@ -303,7 +291,12 @@ public sealed class SelectFoldersForm : Form
         _suppressCheckEvents = true;
         try
         {
+            if (e.Node.Tag is FolderTag tag)
+                _unloaded.RemoveWhere(p => p.StartsWith(tag.RelativePath + "/", StringComparison.OrdinalIgnoreCase));
             SetSubtreeChecked(e.Node, e.Node.Checked);
+            if (!e.Node.Checked)
+                for (var parent = e.Node.Parent; parent != null; parent = parent.Parent)
+                    parent.Checked = false;
         }
         finally
         {
@@ -323,6 +316,7 @@ public sealed class SelectFoldersForm : Form
 
     private void SetAllChecked(bool isChecked)
     {
+        _unloaded.Clear();
         _suppressCheckEvents = true;
         try
         {
@@ -353,10 +347,19 @@ public sealed class SelectFoldersForm : Form
     {
         var selected = new List<string>();
         CollectMinimalCheckedPaths(_tree.Nodes, selected);
+        selected.AddRange(_unloaded);
 
         try
         {
-            _settingsFile.UpdatePair(_pair, owner => owner.SelectedSubfolders = selected);
+            if (selected.Count == 0 && _pair.SelectedSubfolders.Count != 0)
+                throw new InvalidOperationException("Select at least one folder. An empty list would sync everything.");
+            _settingsFile.UpdatePair(_pair, owner =>
+            {
+                if (!owner.SelectedSubfolders.SequenceEqual(_pair.SelectedSubfolders))
+                    throw new InvalidOperationException("Selection changed. Reopen the folder and try again.");
+                owner.SelectedSubfolders = selected;
+            });
+            SavedSelection = selected;
         }
         catch (Exception ex)
         {

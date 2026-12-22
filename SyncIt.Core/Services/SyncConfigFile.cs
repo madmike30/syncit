@@ -69,6 +69,24 @@ public sealed class SyncConfigFile(string path)
             }
         });
 
+    public void EnableAfterPreview(SyncConfig preview, SyncPair pair) =>
+        Update(latest =>
+        {
+            var owner = SyncPairPlanner.FindForEdit(latest, pair.LocalPath);
+            if (owner is null || owner.Id != pair.Id || owner.Enabled ||
+                JsonSerializer.Serialize(latest, Options) != JsonSerializer.Serialize(preview, Options))
+                throw new InvalidOperationException("Settings changed during preview. Reopen the folder and try again.");
+
+            var root = SyncPairPlanner.NormalizeFolder(owner.LocalPath) + "\\";
+            foreach (var other in latest.SyncPairs.Where(p => p.Enabled))
+            {
+                var path = SyncPairPlanner.NormalizeFolder(other.LocalPath) + "\\";
+                if (root.StartsWith(path, StringComparison.OrdinalIgnoreCase) || path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("An overlapping folder is already active. Check Settings.");
+            }
+            owner.Enabled = true;
+        });
+
     private static bool SameScope(SyncPair saved, SyncPair pair) =>
         saved.AccountId == pair.AccountId && saved.SharedDriveId == pair.SharedDriveId &&
         saved.RemoteFolderId == pair.RemoteFolderId &&

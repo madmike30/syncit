@@ -39,6 +39,20 @@ public static class SyncPairPlanner
     public static SyncPair? Owner(SyncConfig config, string pairId) =>
         StateOwners(config.SyncPairs).SingleOrDefault(p => p.Id == pairId);
 
+    // Include disabled folders: adding the same path edits its original mapping.
+    public static SyncPair? FindForEdit(SyncConfig config, string path)
+    {
+        var key = NormalizeFolder(path);
+        var matches = config.SyncPairs.Where(p =>
+            string.Equals(NormalizeFolder(p.LocalPath), key, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (matches.Count == 0) return null;
+        var pair = matches.Count == 1 ? matches[0] :
+            EnabledUnique(config.SyncPairs).SingleOrDefault(p => matches.Contains(p));
+        if (pair is null || Owner(config, pair.Id) != pair)
+            throw new InvalidOperationException("Multiple mappings conflict. Check the folder in Settings.");
+        return pair;
+    }
+
     public static string NormalizeFolder(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;

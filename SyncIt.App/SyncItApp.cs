@@ -1153,7 +1153,11 @@ public sealed partial class SyncItApp : ApplicationContext
     {
         var config = _config;
         var pair = SyncPairPlanner.Owner(config, pairId);
-        if (pair is null) return;
+        if (pair is not null) EditSubfolders(config, pair);
+    }
+
+    private void EditSubfolders(SyncConfig config, SyncPair pair)
+    {
         if (ResolveDrive(pair, config) is not { } drive)
         {
             MessageBox.Show("This folder's Google account is not connected.", "SyncIt",
@@ -1162,7 +1166,18 @@ public sealed partial class SyncItApp : ApplicationContext
         }
 
         using var form = new SelectFoldersForm(pair, SettingsFile, drive);
-        form.ShowDialog();
+        if (form.ShowDialog() != DialogResult.OK || pair.Enabled) return;
+
+        // Only the Add Folder path passes a disabled pair from a fresh disk snapshot.
+        // Preview exactly what the picker saved. "Not now" leaves that selection disabled.
+        var preview = SettingsFile.Load();
+        var saved = SyncPairPlanner.Owner(preview, pair.Id);
+        if (saved is null || saved.Enabled || !saved.SelectedSubfolders.SequenceEqual(form.SavedSelection) ||
+            ResolveDrive(saved, preview) != drive || saved.RemoteFolderId != pair.RemoteFolderId ||
+            saved.LocalPath != pair.LocalPath)
+            throw new InvalidOperationException("Folder settings changed. Reopen the folder to preview it.");
+        if (ConfirmFirstSync(saved, saved.LocalPath, drive) != DialogResult.Yes) return;
+        SettingsFile.EnableAfterPreview(preview, saved);
     }
 
     private void OnSwitchAccount(object? sender, EventArgs e) => ShowAccountForm();
@@ -1311,11 +1326,10 @@ public sealed partial class SyncItApp : ApplicationContext
 
         try
         {
-            var config = JsonSerializer.Deserialize<SyncConfig>(File.ReadAllText(ConfigPath), JsonOpts) ?? new SyncConfig();
-            var normalized = SyncPairPlanner.NormalizeFolder(selectedPath);
-            if (config.SyncPairs.Any(p => SyncPairPlanner.NormalizeFolder(p.LocalPath).Equals(normalized, StringComparison.OrdinalIgnoreCase)))
+            var config = SettingsFile.Load();
+            if (SyncPairPlanner.FindForEdit(config, selectedPath) is { } existing)
             {
-                MessageBox.Show("That folder is already being synced.", "SyncIt", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                EditSubfolders(config, existing);
                 return;
             }
 
