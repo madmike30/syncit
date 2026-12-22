@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Use the active pair for settings, scope comparisons and review decisions when duplicate entries share its ID.
 - Seed legacy state without invalidating history for disabled, incomplete or duplicate pair entries.
 - Persist applied folder and account scope in state.db. On restart, clear mismatched IDs and cursors atomically before use. Existing 1.4.5 state is adopted once.
 - Commit changed remote resets together before adopting settings, so failed reloads retry against the last applied scope.

@@ -1,4 +1,5 @@
 using System.Runtime.Versioning;
+using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 using SyncIt.Core.Services;
 
@@ -356,7 +357,7 @@ public sealed class SelectFoldersForm : Form
 
         try
         {
-            _settingsFile.Update(c => c.SyncPairs.Single(p => p.Id == _pair.Id).SelectedSubfolders = selected);
+            _settingsFile.Update(c => SyncPairPlanner.StateOwners(c.SyncPairs).Single(p => p.Id == _pair.Id).SelectedSubfolders = selected);
         }
         catch (Exception ex)
         {

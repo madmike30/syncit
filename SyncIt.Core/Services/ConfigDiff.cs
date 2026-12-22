@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 
 namespace SyncIt.Core.Services;
@@ -29,8 +30,8 @@ public static class ConfigDiff
             return new ReloadPlan { RestartAll = true };
 
         var plan = new ReloadPlan();
-        var oldPairs = oldC.SyncPairs.Where(p => p.Enabled).ToDictionary(p => p.Id);
-        var newPairs = newC.SyncPairs.Where(p => p.Enabled).ToDictionary(p => p.Id);
+        var oldPairs = SyncPairPlanner.EnabledUnique(oldC.SyncPairs).ToDictionary(p => p.Id);
+        var newPairs = SyncPairPlanner.EnabledUnique(newC.SyncPairs).ToDictionary(p => p.Id);
 
         foreach (var id in oldPairs.Keys.Except(newPairs.Keys)) plan.Stop.Add(id);
         foreach (var id in newPairs.Keys.Except(oldPairs.Keys)) plan.Start.Add(id);

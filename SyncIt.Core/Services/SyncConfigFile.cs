@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 
 namespace SyncIt.Core.Services;
@@ -63,7 +64,7 @@ public sealed class SyncConfigFile(string path)
         {
             ct.ThrowIfCancellationRequested();
             var latest = Read();
-            var saved = latest.SyncPairs.SingleOrDefault(p => p.Id == pair.Id);
+            var saved = SyncPairPlanner.StateOwners(latest.SyncPairs).SingleOrDefault(p => p.Id == pair.Id);
             if (saved is null || !SameScope(saved, pair))
                 throw new InvalidOperationException("The sync folder changed. Review it again.");
 
@@ -88,9 +89,10 @@ public sealed class SyncConfigFile(string path)
             if (File.Exists(path))
             {
                 var latest = Read();
-                foreach (var pair in config.SyncPairs)
+                var previous = SyncPairPlanner.StateOwners(latest.SyncPairs);
+                foreach (var pair in SyncPairPlanner.StateOwners(config.SyncPairs))
                 {
-                    var saved = latest.SyncPairs.SingleOrDefault(p => p.Id == pair.Id);
+                    var saved = previous.SingleOrDefault(p => p.Id == pair.Id);
                     if (saved is not null)
                     {
                         var same = SameScope(saved, pair);

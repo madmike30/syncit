@@ -442,9 +442,7 @@ public sealed class FileStateStore : IFileStateStore
     // invalidate another pair's history. Only an engine starting a pair can rebind it.
     public async Task SeedLegacyScopesAsync(IReadOnlyList<SyncPair> pairs, CancellationToken ct)
     {
-        var candidates = SyncPairPlanner.EnabledUnique(pairs);
-        foreach (var group in pairs.GroupBy(p => p.Id, StringComparer.OrdinalIgnoreCase))
-            if (group.Count() == 1 && !group.First().Enabled) candidates.Add(group.First());
+        var candidates = SyncPairPlanner.StateOwners(pairs);
 
         await using var conn = await OpenAsync();
         using var tx = conn.BeginTransaction();

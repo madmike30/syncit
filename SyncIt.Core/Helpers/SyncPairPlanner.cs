@@ -25,6 +25,17 @@ public static class SyncPairPlanner
         return result;
     }
 
+    // State is keyed by pair ID. An ignored duplicate must not reset the active
+    // owner's cursor or supply a different account when settings are reloaded.
+    public static List<SyncPair> StateOwners(IReadOnlyList<SyncPair> pairs)
+    {
+        var owners = EnabledUnique(pairs);
+        var seen = owners.Select(p => p.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var group in pairs.GroupBy(p => p.Id, StringComparer.OrdinalIgnoreCase))
+            if (!seen.Contains(group.Key) && group.Count() == 1) owners.Add(group.First());
+        return owners;
+    }
+
     public static string NormalizeFolder(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;

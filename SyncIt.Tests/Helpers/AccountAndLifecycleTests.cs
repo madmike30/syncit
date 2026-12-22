@@ -46,6 +46,30 @@ public sealed class AccountAndLifecycleTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DuplicateDoesNotOwnSettingsOrResetTheActivePair(bool disabledFirst)
+    {
+        using var root = new TempDirectory();
+        var settings = new SyncConfigFile(Path.Combine(root.Path, "settings.json"));
+        var active = new SyncPair { Id = "pair", LocalPath = "owner", RemoteFolderId = "drive" };
+        var ignored = new SyncPair { Id = active.Id, LocalPath = "ignored", RemoteFolderId = "other", Enabled = false };
+        var original = new SyncConfig { SyncPairs = disabledFirst ? [ignored, active] : [active, ignored] };
+        settings.Save(original);
+        var stale = settings.Load();
+        settings.Keep(original, active, [], default, ["kept"]);
+        stale.NotifyDeletions = !stale.NotifyDeletions;
+        settings.Save(stale);
+        var latest = settings.Load();
+        latest.SyncPairs.Single(p => p.Enabled).KeepsDriveItem("kept").Should().BeTrue();
+        latest.SyncPairs.Single(p => !p.Enabled).KeepsDriveItem("kept").Should().BeFalse();
+        ConfigDiff.Plan(original, latest).IsNoop.Should().BeTrue();
+        AccountRegistry.PairsWithChangedRemote(original, latest).Should().BeEmpty();
+        latest.SyncPairs.Single(p => p.Enabled).RemoteFolderId = "replacement";
+        AccountRegistry.PairsWithChangedRemote(original, latest).Should().Equal("pair");
+    }
+
     [Fact]
     public void EnabledUnique_DropsDuplicatePairIdsAndFolders()
     {

@@ -1,3 +1,4 @@
+using SyncIt.Core.Helpers;
 using SyncIt.Core.Models;
 
 namespace SyncIt.Core.Services;
@@ -67,9 +68,10 @@ public static class AccountRegistry
     public static IReadOnlyList<string> PairsWithChangedRemote(SyncConfig oldConfig, SyncConfig newConfig)
     {
         var result = new List<string>();
-        foreach (var n in newConfig.SyncPairs)
+        var previous = SyncPairPlanner.StateOwners(oldConfig.SyncPairs);
+        foreach (var n in SyncPairPlanner.StateOwners(newConfig.SyncPairs))
         {
-            var o = oldConfig.SyncPairs.FirstOrDefault(p => p.Id == n.Id);
+            var o = previous.FirstOrDefault(p => p.Id == n.Id);
             if (o is null) continue;
             var oldAccount = ForPair(oldConfig, o)?.Id;
             var newAccount = ForPair(newConfig, n)?.Id;

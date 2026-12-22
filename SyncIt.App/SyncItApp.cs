@@ -1688,7 +1688,7 @@ public sealed partial class SyncItApp : ApplicationContext
                     if (_coordByPair.GetValueOrDefault(pairId) != source) return;
                     engine = _engines.FirstOrDefault(e => e.PairId == pairId);
                 }
-                if (engine is null || !source.MatchesScope(_config.SyncPairs.SingleOrDefault(p => p.Id == pairId))) return;
+                if (engine is null || !source.MatchesScope(SyncPairPlanner.EnabledUnique(_config.SyncPairs).SingleOrDefault(p => p.Id == pairId))) return;
                 var ct = _engineCts.Token;
                 _notifyIcon.Icon = _iconManager.WarningIcon;
                 using var form = new DeletionWarningForm(PairAccountLabel(pairId) ?? pairId, records, engine.RecoveryOnly);
@@ -1696,7 +1696,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 var selected = form.Selection;
                 var decision = form.Decision;
                 if (decision == ReviewAction.Hold || selected.Length == 0 || !IsCurrent()) return;
-                if (!source.MatchesScope(_config.SyncPairs.SingleOrDefault(p => p.Id == pairId))) return;
+                if (!source.MatchesScope(SyncPairPlanner.EnabledUnique(_config.SyncPairs).SingleOrDefault(p => p.Id == pairId))) return;
                 if (decision == ReviewAction.Restore)
                 {
                     // Restore joins engine shutdown itself, so a reload can cancel a long download.
@@ -1707,7 +1707,7 @@ public sealed partial class SyncItApp : ApplicationContext
                 {
                     if (!IsCurrent()) return;
                     var config = _config;
-                    var pair = config.SyncPairs.SingleOrDefault(p => p.Id == pairId);
+                    var pair = SyncPairPlanner.EnabledUnique(config.SyncPairs).SingleOrDefault(p => p.Id == pairId);
                     if (pair is null || !source.MatchesScope(pair)) return;
                     if (selected.Any(r => r.ManualOnly))
                     {
