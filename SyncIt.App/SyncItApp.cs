@@ -983,7 +983,7 @@ public sealed partial class SyncItApp : ApplicationContext
         _statusItem.Text = status.AccountEmail is not null
             ? $"SyncIt — {status.AccountEmail} — {stateText}"
             : $"SyncIt — {stateText}";
-        _pauseItem.Text = status.State == SyncState.Paused ? "Resume Syncing" : "Pause Syncing";
+        _pauseItem.Text = _globalPaused ? "Resume Syncing" : "Pause Syncing";
     }
 
     // =========================================================================

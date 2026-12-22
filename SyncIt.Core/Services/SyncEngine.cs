@@ -488,7 +488,17 @@ public sealed partial class SyncEngine : ISyncEngine
         await _deletionCoordinator.ResolveAsync(_pair.Id, [item.Id], false, CancellationToken.None);
     }
 
-    public void Pause()  { Interlocked.Exchange(ref _paused, 1); SetState(SyncState.Paused); }
+    private CancellationTokenSource? _activeCycle;
+
+    public void Pause()
+    {
+        Interlocked.Exchange(ref _paused, 1);
+        // Stop the current Drive page, including any final pre-trash verification.
+        // Explicit restores have a separate lifetime and remain available.
+        try { _ = Volatile.Read(ref _activeCycle)?.CancelAsync(); }
+        catch (ObjectDisposedException) { } // The cycle just finished.
+        SetState(SyncState.Paused);
+    }
     public void Resume()
     {
         if (RecoveryOnly) return;
@@ -798,13 +808,19 @@ public sealed partial class SyncEngine : ISyncEngine
     private async Task<bool> RunSyncCycleAsync(SyncPair pair, CancellationToken ct)
     {
         // Poll and Sync Now must read, apply and commit Drive pages in order.
+        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
         await _cycleLock.WaitAsync(ct);
         try
         {
+            Volatile.Write(ref _activeCycle, cycle);
             if (_stopping || IsHeld()) return false;
-            return await ApplySyncCycleAsync(pair, ct);
+            return await ApplySyncCycleAsync(pair, cycle.Token);
         }
-        finally { _cycleLock.Release(); }
+        finally
+        {
+            Volatile.Write(ref _activeCycle, null);
+            _cycleLock.Release();
+        }
     }
 
     private async Task<bool> ApplySyncCycleAsync(SyncPair pair, CancellationToken ct)
@@ -824,6 +840,7 @@ public sealed partial class SyncEngine : ISyncEngine
             try
             {
                 (changes, newToken) = await _driveService.ListChangesAsync(pageToken, ct);
+                ct.ThrowIfCancellationRequested();
             }
             catch (Exception ex) when (DriveErrors.IsExpiredPageToken(ex))
             {
@@ -838,15 +855,16 @@ public sealed partial class SyncEngine : ISyncEngine
                 // keep its old token so the entire inventory is retried on resume.
                 if (await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Local) > 0)
                     await ReconcileLocalChangesAsync(pair, ct, reviewOnly: true);
-                if (_deletionCoordinator.FrozenCount > 0) return false;
+                if (IsHeld()) return false;
                 var listedIds = new HashSet<string>(StringComparer.Ordinal);
                 await InitialSyncAsync(pair, ct, listedIds);
-                if (_deletionCoordinator.FrozenCount > 0 || initialInterruptions != Interlocked.Read(ref _interruptedTransfers))
+                if (IsHeld() || initialInterruptions != Interlocked.Read(ref _interruptedTransfers))
                 {
                     _metrics.EndCycle();
                     return false;
                 }
                 await JournalMissingDriveItemsAsync(pair, listedIds, ct);
+                ct.ThrowIfCancellationRequested();
                 await _stateStore.SavePageTokenAsync(pair.Id, freshToken);
                 LogActivity(ActivityType.Info, "", details: "Full rescan after Drive change history expired");
                 await _stateStore.SetLastSyncTimeAsync(pair.Id, DateTime.UtcNow);
@@ -860,7 +878,8 @@ public sealed partial class SyncEngine : ISyncEngine
             var removals = new List<DeletionRecord>();
             foreach (var change in changes)
             {
-                if (_deletionCoordinator.FrozenCount > 0)
+                ct.ThrowIfCancellationRequested();
+                if (IsHeld())
                 {
                     _metrics.EndCycle();
                     return false;
@@ -887,6 +906,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 }
 
                 var relativePath = await _driveService.GetRelativePathAsync(change.FileId!, pair.RemoteFolderId, ct);
+                ct.ThrowIfCancellationRequested();
                 if (relativePath is null) continue;
                 relativePath = GetRemoteSyncRelativePath(change.File, relativePath);
 
@@ -917,6 +937,7 @@ public sealed partial class SyncEngine : ISyncEngine
                 await HandleRemoteChangeAsync(change.File, relativePath, pair, ct);
             }
 
+            ct.ThrowIfCancellationRequested();
             if (initialInterruptions != Interlocked.Read(ref _interruptedTransfers))
             {
                 _metrics.EndCycle();
@@ -925,10 +946,12 @@ public sealed partial class SyncEngine : ISyncEngine
 
             // Journal the entire page before advancing its checkpoint, with only one review.
             if (removals.Count > 0) await _deletionCoordinator.SubmitAsync(pair, removals, ct);
+            ct.ThrowIfCancellationRequested();
             await _stateStore.SavePageTokenAsync(pair.Id, newToken);
             if (deferred.Count > 0 && SyncModePolicy.AllowsDownload(pair))
                 await RetryDeferredAsync(pair, deferred, changes, ct);
 
+            ct.ThrowIfCancellationRequested();
             // Execute any approved deletions
             await _deletionCoordinator.ExecuteApprovedAsync(pair, ct);
 
@@ -940,7 +963,7 @@ public sealed partial class SyncEngine : ISyncEngine
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             _metrics.EndCycle();
-            _logger.LogInformation("Sync cycle cancelled for pair {Id} (shutdown).", pair.Id);
+            _logger.LogInformation("Sync cycle cancelled for pair {Id}.", pair.Id);
             return false;
         }
         catch (Exception ex)
@@ -2288,6 +2311,8 @@ public sealed partial class SyncEngine : ISyncEngine
             return false;
         }
 
+        ct.ThrowIfCancellationRequested();
+        if (!explicitRestore && TransferBlocked()) return false;
         // Folders are handled by EnsureFolderPathAsync, not download
         if (isFolder)
         {

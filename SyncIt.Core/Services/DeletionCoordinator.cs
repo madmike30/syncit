@@ -137,6 +137,7 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
 
     private async Task<bool> ExecuteReadyAsync(SyncPair pair, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         // Tick grace cycles for all pending deletions — items reaching 0 execute below
         await _journal.DecrementAllPendingGraceCyclesAsync(pair.Id, ct);
 
@@ -162,7 +163,8 @@ public sealed class DeletionCoordinator : IDeletionCoordinator
                     continue;
                 }
                 record = del with { TrashPath = path };
-                await _journal.UpdateStatusAsync(record.Id, DeletionStatus.Executed, DateTime.UtcNow, record.TrashPath, ct: ct);
+                // Once the file is in trash, finish recording its recovery location even on pause.
+                await _journal.UpdateStatusAsync(record.Id, DeletionStatus.Executed, DateTime.UtcNow, record.TrashPath, ct: CancellationToken.None);
                 await _stateStore.MarkDeletedAsync(record.SyncPairId, record.Side, record.RelativePath);
 
                 _ = _activityLog?.RecordAsync(new ActivityRecord

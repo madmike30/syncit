@@ -632,6 +632,40 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PauseDuringPoll_ReplaysPageWithoutCreatingFoldersOrAdvancingTrash(bool duringPathLookup)
+    {
+        using var root = new TempDirectory();
+        var h = await Engine(root.Path);
+        await using var engine = h.Engine;
+        await h.Store.SavePageTokenAsync(h.Pair.Id, "before");
+        var folder = new DriveFile { Id = "dir", Name = "incoming", MimeType = "application/vnd.google-apps.folder" };
+        var changes = new[] { new Change { FileId = "dir", File = folder },
+            new Change { FileId = "removed", File = new DriveFile { Id = "removed", Trashed = true } } };
+        var hold = true;
+        h.Drive.Setup(d => d.ListChangesAsync("before", It.IsAny<CancellationToken>()))
+            .Callback(() => { if (hold && !duringPathLookup) engine.Pause(); })
+            .ReturnsAsync(((IReadOnlyList<Change>)changes, "after"));
+        h.Drive.Setup(d => d.GetRelativePathAsync("dir", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .Callback(() => { if (hold && duringPathLookup) engine.Pause(); })
+            .ReturnsAsync(folder.Name);
+
+        await engine.TriggerSyncAsync(default);
+        var path = Path.Combine(root.Path, folder.Name);
+        Directory.Exists(path).Should().BeFalse();
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("before");
+        h.Del.Invocations.Should().NotContain(i => i.Method.Name == "SubmitAsync" || i.Method.Name == "ExecuteApprovedAsync");
+
+        hold = false;
+        engine.Resume();
+        await engine.TriggerSyncAsync(default);
+        Directory.Exists(path).Should().BeTrue();
+        (await h.Store.GetPageTokenAsync(h.Pair.Id)).Should().Be("after");
+        h.Del.Verify(d => d.ExecuteApprovedAsync(h.Pair, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task LastDownloadPausedForReview_RetriesSamePageOnResume()
     {
