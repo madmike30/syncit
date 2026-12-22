@@ -124,6 +124,7 @@ public sealed partial class SyncEngine : ISyncEngine
 
     // Semaphore: max 3 concurrent transfers
     private volatile bool _starting;
+    private Task _startupRetry = Task.CompletedTask;
     private volatile bool _stopping;
     private long _interruptedTransfers;
 
@@ -197,6 +198,39 @@ public sealed partial class SyncEngine : ISyncEngine
             pair.Id, pair.LocalPath, pair.RemoteFolderName);
 
         _starting = true;
+        _internalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = _internalCts.Token;
+        await TryStartAsync(pair, token);
+        if (_starting && !RecoveryOnly)
+            _startupRetry = RetryStartupAsync(pair, token);
+    }
+
+    // A failed access check or scan has no poller. Use the same wake signal for
+    // connectivity changes and Sync Now, and never bypass startup validation.
+    private async Task RetryStartupAsync(SyncPair pair, CancellationToken ct)
+    {
+        while (_starting && !RecoveryOnly)
+        {
+            await WaitForNextCycleAsync(TimeSpan.FromSeconds(30), ct);
+            await _cycleLock.WaitAsync(ct);
+            try
+            {
+                if (_stopping || IsHeld()) continue;
+                await TryStartAsync(pair, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                StopFileSystemWatcher();
+                _changeQueue.Clear();
+                _logger.LogError(ex, "Startup retry failed for pair {Id}", pair.Id);
+                SetState(SyncState.Error, ex.Message);
+            }
+            finally { _cycleLock.Release(); }
+        }
+    }
+
+    private async Task TryStartAsync(SyncPair pair, CancellationToken ct)
+    {
         // Settings can reach disk just before shutdown or a failed hot reload.
         await _stateStore.BindPairAsync(pair, ct);
         // Resume an interrupted Keep after the settings commit, before any scan.
@@ -244,10 +278,10 @@ public sealed partial class SyncEngine : ISyncEngine
         SetupFileSystemWatcher(pair);
 
         // Step 5: Initial sync if no baseline exists, otherwise reconcile
-        var baselineCount = await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Local);
         Func<CancellationToken, Task>? deferred = null;
         try
         {
+            var baselineCount = await _stateStore.CountRecordsAsync(pair.Id, SyncSide.Local);
             if (baselineCount == 0 || await _stateStore.InventoryPendingAsync(pair.Id, ct))
             {
                 SetState(SyncState.Syncing, "Initial sync...");
@@ -280,7 +314,7 @@ public sealed partial class SyncEngine : ISyncEngine
                     deferred = token => ReconcileNewFilesViaInitialSyncAsync(pair, pending, token);
             }
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Initial sync/reconcile failed for pair {Id}", pair.Id);
@@ -290,12 +324,11 @@ public sealed partial class SyncEngine : ISyncEngine
             return;
         }
 
+        _lastError = null;
         SetState(SyncState.Idle);
 
         // Step 6: Start the change consumer and poll loop concurrently
-        // Link the external ct with our internal CTS so DisposeAsync can cancel both
-        _internalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var linkedCt = _internalCts.Token;
+        var linkedCt = ct;
         if (deferred is not null)
             _startupWork = WaitForReviewAndCompareAsync(deferred, linkedCt);
 
@@ -449,7 +482,12 @@ public sealed partial class SyncEngine : ISyncEngine
 
     public async Task TriggerSyncAsync(CancellationToken ct)
     {
-        if (_starting || _stopping || !_startupWork.IsCompletedSuccessfully || IsHeld()) return;
+        if (_stopping || ct.IsCancellationRequested || !_startupWork.IsCompletedSuccessfully || IsHeld()) return;
+        if (_starting)
+        {
+            WakeUp();
+            return;
+        }
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _internalCts?.Token ?? default);
         await RunSyncCycleAsync(_pair, linked.Token);
     }
@@ -540,8 +578,18 @@ public sealed partial class SyncEngine : ISyncEngine
     {
         while (_localRootMissing)
         {
-            try { await Task.Delay(LocalRootRecheck); } catch { return; }
+            try { await Task.Delay(LocalRootRecheck, _restoreStop.Token); }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+            if (_stopping) return;
             if (!Directory.Exists(pair.LocalPath)) continue;
+            // A failed startup removed its watcher. Let the validated retry own its replacement.
+            if (_starting && _fsw is null)
+            {
+                _localRootMissing = false;
+                WakeUp();
+                return;
+            }
             _localRootMissing = false;
             _lastError = null;
             _logger.LogInformation("Local folder for pair {Id} is back; resuming.", pair.Id);
@@ -1474,7 +1522,10 @@ public sealed partial class SyncEngine : ISyncEngine
             if (localRecord.ContentHash is { Length: > 0 } hash &&
                 (hash.Equals(baseline.ContentHash, StringComparison.OrdinalIgnoreCase) ||
                  hash.Equals(localBaseline?.ContentHash, StringComparison.OrdinalIgnoreCase)))
+            {
+                await SetOverlayAsync(ev.RelativePath, OverlaySyncState.Synced, ct);
                 return;
+            }
 
             if (baseline.DriveRevisionId is not null || baseline.ContentHash is not null)
             {
@@ -2854,6 +2905,9 @@ public sealed partial class SyncEngine : ISyncEngine
         if (_internalCts is not null)
         {
             await _internalCts.CancelAsync();
+            // No retry can create a new watcher or worker after the shutdown snapshot.
+            try { await _startupRetry; }
+            catch (OperationCanceledException) { }
 
             // Wait for tasks to complete (with timeout to avoid hanging)
             var tasks = new List<Task>();

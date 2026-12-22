@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.5.0 - Release candidate
+- Retry failed Drive startup and interrupted scans on reconnect, Sync Now or the next retry interval. Clear pending Explorer status after a no-op watcher event.
 - Skip reverted and duplicate watcher edits. Check Drive content on replay even when the revision ID is unavailable.
 - Preserve the last shared content on rename so a paused upload checks for newer Drive edits when it resumes.
 - Open dashboard actions on the active folder and its own Drive connection. Reject changes from a picker opened for a previous scope.

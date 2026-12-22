@@ -1586,6 +1586,65 @@ public sealed class V14FeatureTests
         await h.Engine.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartupFailure_RetriesFullValidationThenPollsOnceAwake(bool interruptedScan)
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path);
+        await using var engine = h.Engine;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        var attempts = 0;
+        var polled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Config.PollIntervalSeconds = 1;
+        h.Drive.Setup(d => d.GetStartPageTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("t");
+        h.Drive.Setup(d => d.GetFileAsync(h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => ++attempts == 1 && !interruptedScan ? null : new DriveFile { Id = h.Pair.RemoteFolderId });
+        h.Drive.Setup(d => d.ListFilesWithPathsAsync(h.Pair.RemoteFolderId, "", It.IsAny<CancellationToken>()))
+            .Returns(() => attempts == 1 ? throw new TaskCanceledException("request timeout") : Items());
+        h.Drive.Setup(d => d.ListChangesAsync("t", It.IsAny<CancellationToken>()))
+            .Callback(() => polled.TrySetResult())
+            .ReturnsAsync(((IReadOnlyList<Change>)Array.Empty<Change>(), "t2"));
+
+        await engine.StartAsync(h.Pair, ct);
+        engine.GetStatus().State.Should().Be(SyncState.Error);
+        engine.Pause();
+        await engine.TriggerSyncAsync(ct);
+        attempts.Should().Be(1);
+        engine.Resume();
+        if (interruptedScan) engine.WakeUp();
+        else await engine.TriggerSyncAsync(ct);
+        await polled.Task.WaitAsync(ct);
+        attempts.Should().Be(2);
+        (await h.Store.InventoryPendingAsync(h.Pair.Id, ct)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Shutdown_CancelsStartupRetryBeforeWatcherAndPoll()
+    {
+        using var temp = new TempDirectory();
+        var h = await Engine(temp.Path);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var retry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Drive.Setup(d => d.GetStartPageTokenAsync(It.IsAny<CancellationToken>())).ReturnsAsync("t");
+        h.Drive.Setup(d => d.GetFileAsync(h.Pair.RemoteFolderId, It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
+        await h.Engine.StartAsync(h.Pair, timeout.Token);
+        h.Drive.Setup(d => d.GetFileAsync(h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
+            .Returns(async (string id, CancellationToken ct) =>
+            {
+                retry.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return new DriveFile { Id = id };
+            });
+        h.Engine.WakeUp();
+        await retry.Task.WaitAsync(timeout.Token);
+        await h.Engine.DisposeAsync().AsTask().WaitAsync(timeout.Token);
+        h.Drive.Verify(d => d.ListChangesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        h.Drive.Verify(d => d.ListFilesWithPathsAsync(It.IsAny<string>(), "", It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task OutsideActiveHours_NoRemotePolling()
     {
