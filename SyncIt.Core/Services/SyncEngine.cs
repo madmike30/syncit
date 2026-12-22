@@ -1468,21 +1468,27 @@ public sealed partial class SyncEngine : ISyncEngine
             var localRecord = await BuildLocalRecordAsync(pair.Id, ev.RelativePath, absolutePath);
             if (localRecord is null) return;
 
-            if (baseline.DriveRevisionId is not null &&
-                !string.Equals(baseline.ContentHash, localRecord.ContentHash, StringComparison.OrdinalIgnoreCase))
+            // A watcher replay can outlive an edit (including undo during a frozen rename).
+            // With no local delta, leave any newer Drive revision for the normal poll.
+            var localBaseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, ev.RelativePath);
+            if (localRecord.ContentHash is { Length: > 0 } hash &&
+                (hash.Equals(baseline.ContentHash, StringComparison.OrdinalIgnoreCase) ||
+                 hash.Equals(localBaseline?.ContentHash, StringComparison.OrdinalIgnoreCase)))
+                return;
+
+            if (baseline.DriveRevisionId is not null || baseline.ContentHash is not null)
             {
-                // Both sides may have changed — check conflict
-                var localBaseline = await _stateStore.GetRecordAsync(pair.Id, SyncSide.Local, ev.RelativePath);
-                if (localBaseline is not null &&
-                    !string.Equals(localRecord.ContentHash, localBaseline.ContentHash, StringComparison.OrdinalIgnoreCase))
+                var remoteFile = await _driveService.GetFileAsync(baseline.DriveFileId, ct);
+                if (remoteFile is null || remoteFile.Trashed == true || remoteFile.Id != baseline.DriveFileId)
                 {
-                    // Local changed since baseline — check if remote also changed
-                    var remoteFile = await _driveService.GetFileAsync(baseline.DriveFileId, ct);
-                    if (remoteFile is not null && remoteFile.HeadRevisionId != baseline.DriveRevisionId)
-                    {
-                        await ResolveConflictAsync(localRecord, remoteFile, ev.RelativePath, pair, ct, ev);
-                        return;
-                    }
+                    await ReportCollisionAsync(pair, ev.RelativePath, "Drive file unavailable. Local copy kept for review.");
+                    return;
+                }
+                if ((baseline.DriveRevisionId is not null && remoteFile.HeadRevisionId != baseline.DriveRevisionId) ||
+                    (baseline.ContentHash is not null && !string.Equals(remoteFile.Md5Checksum, baseline.ContentHash, StringComparison.OrdinalIgnoreCase)))
+                {
+                    await ResolveConflictAsync(localRecord, remoteFile, ev.RelativePath, pair, ct, ev);
+                    return;
                 }
             }
 

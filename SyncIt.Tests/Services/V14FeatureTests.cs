@@ -1262,8 +1262,11 @@ public sealed class V14FeatureTests
             It.IsAny<CancellationToken>()), Times.Never);
     }
 
-    [Fact]
-    public async Task Rename_DeferredUploadChecksForInterveningDriveEdit()
+    [Theory]
+    [InlineData(false, "r1")]
+    [InlineData(true, "r1")]
+    [InlineData(false, null)]
+    public async Task Rename_DeferredUploadChecksForInterveningDriveEdit(bool undo, string? revision)
     {
         using var root = new TempDirectory();
         var h = await Engine(root.Path, p => p.ConflictPolicy.Resolution = ConflictResolution.PreferRemote);
@@ -1281,7 +1284,7 @@ public sealed class V14FeatureTests
         h.Del.SetupGet(d => d.FrozenCount).Returns(() => paused ? 1 : 0);
         h.Drive.Setup(d => d.MoveFileAsync("id", "new.txt", h.Pair.RemoteFolderId, It.IsAny<CancellationToken>()))
             .Callback(() => paused = true)
-            .ReturnsAsync(new DriveFile { Id = "id", Name = "new.txt", Md5Checksum = hash, HeadRevisionId = "r1" });
+            .ReturnsAsync(new DriveFile { Id = "id", Name = "new.txt", Md5Checksum = hash, HeadRevisionId = revision });
         var rename = new ChangeEvent { SyncPairId = h.Pair.Id, Kind = ChangeKind.Renamed,
             RelativePath = "new.txt", OldRelativePath = "old.txt" };
         await Invoke(h.Engine, "HandleLocalChangeAsync", rename, h.Pair, CancellationToken.None);
@@ -1289,6 +1292,11 @@ public sealed class V14FeatureTests
         var saved = await h.Store.GetRecordAsync(h.Pair.Id, SyncSide.Local, "new.txt");
         saved.Should().NotBeNull();
         saved!.ContentHash.Should().Be(hash);
+        if (undo)
+        {
+            File.WriteAllText(path, "same");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        }
         h.Drive.Setup(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()))
             .ReturnsAsync(new DriveFile { Id = "id", Name = "new.txt", MimeType = "text/plain",
                 Md5Checksum = "22af645d1859cb5ca6da0c484f1f37ea", HeadRevisionId = "r2" });
@@ -1304,8 +1312,8 @@ public sealed class V14FeatureTests
             await Invoke(h.Engine, "HandleLocalChangeAsync", retry, h.Pair, timeout.Token);
             break;
         }
-        File.ReadAllText(path).Should().Be("new");
-        h.Drive.Verify(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        File.ReadAllText(path).Should().Be(undo ? "same" : "new");
+        if (!undo) h.Drive.Verify(d => d.GetFileAsync("id", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
         h.Drive.Invocations.Should().NotContain(i => i.Method.Name == "UpdateFileAsync");
         await h.Engine.DisposeAsync();
     }
