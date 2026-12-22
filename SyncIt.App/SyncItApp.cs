@@ -189,6 +189,14 @@ public sealed partial class SyncItApp : ApplicationContext
                 await SaveConfigQuietlyAsync(ct);
             }
 
+            // Bind the pre-upgrade state before any settings edits, including disabled pairs.
+            using (var startupStore = CreateStateStore())
+            {
+                await startupStore.InitializeAsync(ct);
+                foreach (var pair in _config.SyncPairs)
+                    await startupStore.BindPairAsync(pair, ct);
+            }
+
             var driveService = await InitializeAccountsAsync(ct)
                 ?? throw new InvalidOperationException("No signed-in Google account could be initialized.");
             _driveService = driveService;

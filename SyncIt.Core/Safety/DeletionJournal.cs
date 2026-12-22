@@ -86,7 +86,7 @@ public sealed class DeletionJournal : IDisposable
     // A review is valid only for the same local root and Drive identity, including after offline edits.
     private (string PairId, string Scope)? _boundScope;
 
-    private static string ScopeKey(SyncPair pair) =>
+    internal static string ScopeKey(SyncPair pair) =>
         System.Text.Json.JsonSerializer.Serialize(new {
             Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(PathHelper.Expand(pair.LocalPath))).ToUpperInvariant(),
             pair.AccountId, pair.SharedDriveId, pair.RemoteFolderId

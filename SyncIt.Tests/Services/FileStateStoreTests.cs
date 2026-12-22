@@ -21,6 +21,35 @@ public sealed class FileStateStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AppliedScopeSurvivesRestart_AdoptsLegacyOnceAndResetsChangedRemote()
+    {
+        using var root = new TempDirectory();
+        var path = Path.Combine(root.Path, "state.db");
+        var pair = new SyncPair { Id = "pair", LocalPath = root.Path, RemoteFolderId = "old" };
+        FileStateStore Open() => new(path, Microsoft.Extensions.Logging.Abstractions.NullLogger<FileStateStore>.Instance);
+        using (var old = Open())
+        {
+            await old.InitializeAsync();
+            await old.SavePageTokenAsync(pair.Id, "cursor");
+            await old.UpsertRecordAsync(new FileRecord { SyncPairId = pair.Id, RelativePath = "same.txt",
+                Side = SyncSide.Remote, DriveFileId = "old-id" });
+            await old.BindPairAsync(pair, default);
+        }
+        using var restarted = Open();
+        await restarted.InitializeAsync();
+        await restarted.BindPairAsync(pair, default);
+        (await restarted.GetPageTokenAsync(pair.Id)).Should().Be("cursor");
+        (await restarted.GetRecordAsync(pair.Id, SyncSide.Remote, "same.txt"))!.DriveFileId.Should().Be("old-id");
+        pair.RemoteFolderId = "new";
+        await restarted.BindPairAsync(pair, default);
+        (await restarted.GetPageTokenAsync(pair.Id)).Should().BeNull();
+        (await restarted.GetRecordAsync(pair.Id, SyncSide.Remote, "same.txt")).Should().BeNull();
+        await restarted.SavePageTokenAsync(pair.Id, "fresh");
+        await restarted.BindPairAsync(pair, default);
+        (await restarted.GetPageTokenAsync(pair.Id)).Should().Be("fresh");
+    }
+
+    [Fact]
     public async Task FailedRemoteReset_RollsBackAllPairsAndRetryClearsOnlyChangedState()
     {
         var name = Guid.NewGuid().ToString("N");

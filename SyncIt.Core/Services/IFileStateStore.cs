@@ -62,6 +62,9 @@ public interface IFileStateStore : IDisposable
 
     /// <summary>Forgets all sync state of one pair (used when its account or remote changes, or it is removed).</summary>
     Task DeletePairAsync(string syncPairId);
+
+    /// <summary>Bind legacy state once and invalidate a different scope before using its cursor or files.</summary>
+    Task BindPairAsync(SyncPair pair, CancellationToken ct);
     Task DeferDownloadAsync(string pairId, DeferredDownload item, CancellationToken ct);
     Task<IReadOnlyList<DeferredDownload>> DeferredDownloadsAsync(string pairId, CancellationToken ct);
     Task ClearDestinationAsync(string pairId, string driveId, string heldPath, CancellationToken ct);

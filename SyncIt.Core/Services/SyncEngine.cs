@@ -197,6 +197,8 @@ public sealed partial class SyncEngine : ISyncEngine
             pair.Id, pair.LocalPath, pair.RemoteFolderName);
 
         _starting = true;
+        // Settings can reach disk just before shutdown or a failed hot reload.
+        await _stateStore.BindPairAsync(pair, ct);
         // Resume an interrupted Keep after the settings commit, before any scan.
         if (pair.CloudOnlyDriveIds.Length > 0) await RetireCloudOnlyAsync(ct);
         // Step 1: Startup safety validation

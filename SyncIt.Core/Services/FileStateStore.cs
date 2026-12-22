@@ -94,6 +94,7 @@ public sealed class FileStateStore : IFileStateStore
             """, ct);
 
         await ExecuteNonQueryAsync(conn, """
+            CREATE TABLE IF NOT EXISTS applied_scopes (pair TEXT PRIMARY KEY, scope TEXT NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS pending_inventory (pair TEXT PRIMARY KEY) STRICT;
             CREATE TABLE IF NOT EXISTS pending_publications (
                 pair TEXT NOT NULL, path TEXT NOT NULL, identity TEXT NOT NULL, payload TEXT NOT NULL,
@@ -423,13 +424,37 @@ public sealed class FileStateStore : IFileStateStore
     {
         await using var conn = await OpenAsync();
         using var tx = conn.BeginTransaction();
+        foreach (var id in pairIds)
+            await ClearPairAsync(conn, tx, id, ct);
+        tx.Commit();
+    }
+
+    private static async Task ClearPairAsync(SqliteConnection conn, SqliteTransaction tx, string id, CancellationToken ct)
+    {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "DELETE FROM file_records WHERE sync_pair_id=@p; DELETE FROM pair_state WHERE sync_pair_id=@p; DELETE FROM deferred_downloads WHERE pair=@p; DELETE FROM pending_publications WHERE pair=@p; DELETE FROM pending_inventory WHERE pair=@p;";
-        var parameter = cmd.Parameters.Add("@p", SqliteType.Text);
-        foreach (var id in pairIds)
+        cmd.CommandText = "DELETE FROM file_records WHERE sync_pair_id=@p; DELETE FROM pair_state WHERE sync_pair_id=@p; DELETE FROM deferred_downloads WHERE pair=@p; DELETE FROM pending_publications WHERE pair=@p; DELETE FROM pending_inventory WHERE pair=@p; DELETE FROM applied_scopes WHERE pair=@p;";
+        cmd.Parameters.AddWithValue("@p", id);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task BindPairAsync(SyncPair pair, CancellationToken ct)
+    {
+        var scope = Safety.DeletionJournal.ScopeKey(pair);
+        await using var conn = await OpenAsync();
+        using var tx = conn.BeginTransaction();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.Parameters.AddWithValue("@p", pair.Id);
+        cmd.CommandText = "SELECT scope FROM applied_scopes WHERE pair=@p";
+        var previous = await cmd.ExecuteScalarAsync(ct) as string;
+        if (previous != scope)
         {
-            parameter.Value = id;
+            // 1.4.5 had no binding. Adopt its existing records once, without a destructive rescan.
+            // Subsequent changes must clear the old IDs and cursor in the same commit as the binding.
+            if (previous != null) await ClearPairAsync(conn, tx, pair.Id, ct);
+            cmd.CommandText = "INSERT INTO applied_scopes(pair,scope) VALUES(@p,@scope)";
+            cmd.Parameters.AddWithValue("@scope", scope);
             await cmd.ExecuteNonQueryAsync(ct);
         }
         tx.Commit();
